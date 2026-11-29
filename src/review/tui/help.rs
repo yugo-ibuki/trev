@@ -46,7 +46,7 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ),
             (
                 "Ctrl+P",
-                "ファイル検索。Tab でパス / 中身、Enter で検索 / 開く",
+                "ファイル検索。Tab でパス / 中身、Enter で確定・検索、j / k で移動、/ で編集",
             ),
             (
                 "gd / gr",
