@@ -206,13 +206,16 @@ impl App {
         frame.render_widget(Clear, area);
         let block = panel("操作ヘルプ", true);
         let inner = block.inner(area);
-        let padded = inner.inner(if inner.width >= 12 {
-            Margin::new(2, 0)
-        } else {
-            Margin::new(0, 0)
-        });
-        let [body, footer] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(padded);
+        // Keep the title and footer off the borders without crowding short terminals.
+        let horizontal = if inner.width >= 12 { 2 } else { 0 };
+        let vertical = u16::from(inner.height >= 8);
+        let padded = inner.inner(Margin::new(horizontal, vertical));
+        let [body, _, footer] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(vertical),
+            Constraint::Length(1),
+        ])
+        .areas(padded);
         let lines = help_lines(body.width);
         self.help_page = body.height.max(1);
         self.help_max = lines
@@ -238,6 +241,24 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_leaves_blank_rows_inside_the_top_and_bottom_borders() {
+        use ratatui::backend::TestBackend;
+
+        let (_fixture, mut app) = super::super::tests::app();
+        app.overlay = Overlay::Help(0);
+        let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+        let buffer = terminal.draw(|frame| app.draw(frame)).unwrap().buffer;
+        let area = popup(buffer.area, 92, 90);
+        let blank = |y| (area.x + 1..area.right() - 1).all(|x| buffer[(x, y)].symbol() == " ");
+
+        assert!(blank(area.y + 1));
+        assert!(!blank(area.y + 2));
+        assert!(blank(area.bottom() - 4));
+        assert!(!blank(area.bottom() - 3));
+        assert!(blank(area.bottom() - 2));
+    }
 
     #[test]
     fn help_separates_sections_and_aligns_descriptions_without_clipping() {
