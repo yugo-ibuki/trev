@@ -6,6 +6,7 @@ use crate::review::all_files;
 pub(super) struct FileBrowser {
     pub(super) active: bool,
     pub(super) query: String,
+    caret: SearchCaret,
     pub(super) editing: bool,
     diff_collapsed: HashSet<String>,
     head: Option<String>,
@@ -56,21 +57,15 @@ impl App {
                 browser.editing = false;
                 return;
             }
-            KeyCode::Backspace => {
-                if browser.query.pop().is_none() {
+            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+                browser.query.clear();
+                browser.caret = SearchCaret::default();
+            }
+            _ => {
+                if !browser.caret.edit(&mut browser.query, key, 4096) {
                     return;
                 }
             }
-            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => browser.query.clear(),
-            KeyCode::Char(c)
-                if !key.modifiers.intersects(
-                    KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT,
-                ) && !c.is_control()
-                    && browser.query.len() < 4096 =>
-            {
-                browser.query.push(c)
-            }
-            _ => return,
         }
         if was_empty != browser.query.is_empty() {
             std::mem::swap(&mut self.collapsed, &mut browser.diff_collapsed);
@@ -103,10 +98,14 @@ impl App {
         } else {
             "  p:編集"
         };
-        frame.render_widget(
-            Paragraph::new(format!("パス: {}{hint}", clean(&browser.query)))
-                .style(Style::default().fg(Color::Cyan)),
+        draw_search_input(
+            frame,
             filter,
+            "パス: ",
+            &browser.query,
+            browser.editing.then_some(browser.caret),
+            hint,
+            Style::default().fg(Color::Cyan),
         );
         if matches!(self.overlay, Overlay::None) || self.browser_source() {
             self.register_click(filter, MouseAction::PathFilter);
@@ -142,6 +141,7 @@ impl App {
                 head: Some(head),
                 paths_job: Some(rx),
                 query: std::mem::take(&mut self.file_browser.query),
+                caret: self.file_browser.caret,
                 diff_collapsed: std::mem::take(&mut self.file_browser.diff_collapsed),
                 ..Default::default()
             };

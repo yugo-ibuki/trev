@@ -7,6 +7,7 @@ pub(super) struct Symbols {
     path: String,
     mode: SymbolMode,
     query: String,
+    caret: SearchCaret,
     editing: bool,
     selected: usize,
     submitted: Option<(SymbolMode, String)>,
@@ -100,6 +101,7 @@ impl Symbols {
             mode,
             origin,
             query: String::new(),
+            caret: SearchCaret::default(),
             editing: true,
             selected: 0,
             submitted: None,
@@ -507,21 +509,8 @@ impl App {
                 search.selected =
                     shifted(search.selected, self.page_height as isize, search.count())
             }
-            KeyCode::Home => search.selected = 0,
-            KeyCode::End => search.selected = search.count().saturating_sub(1),
-            KeyCode::Backspace if search.editing => {
-                search.query.pop();
-                search.invalidate();
-            }
-            KeyCode::Char(c)
-                if search.editing
-                    && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT)
-                    && !c.is_control()
-                    && search.query.len() < 512 =>
-            {
-                search.query.push(c);
-                search.invalidate();
-            }
+            KeyCode::Home if !search.editing => search.selected = 0,
+            KeyCode::End if !search.editing => search.selected = search.count().saturating_sub(1),
             KeyCode::Enter
                 if !search.query.is_empty()
                     && search.job.is_none()
@@ -550,6 +539,11 @@ impl App {
                         );
                     });
                     search.source_job = Some((path, line, rx));
+                }
+            }
+            _ if search.editing => {
+                if search.caret.edit(&mut search.query, key, 512) {
+                    search.invalidate();
                 }
             }
             _ => {}
@@ -586,9 +580,14 @@ impl App {
         };
         self.draw_click_tabs(frame, regions[0], &labels, active);
         let hint = if search.editing { "入力中" } else { "/:編集" };
-        frame.render_widget(
-            Paragraph::new(format!("検索語: {}  [{hint}]", clean(&search.query))),
+        draw_search_input(
+            frame,
             regions[1],
+            "検索語: ",
+            &search.query,
+            search.editing.then_some(search.caret),
+            &format!("  [{hint}]"),
+            Style::default(),
         );
         if !search.editing {
             self.register_click(regions[1], MouseAction::Key(KeyCode::Char('/')));

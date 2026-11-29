@@ -100,6 +100,7 @@ enum CodeView {
 struct Picker {
     target: usize,
     query: String,
+    caret: SearchCaret,
     selected: usize,
 }
 
@@ -115,6 +116,8 @@ mod mouse;
 mod mouse_ui;
 use mouse_ui::MouseAction;
 mod result_preview;
+mod search_input;
+use search_input::{draw_search_input, SearchCaret};
 mod symbols;
 use crate::review::symbols::SymbolMode;
 use all_files::AllFiles;
@@ -202,6 +205,8 @@ struct App {
     comparison: Comparison,
     viewed: ViewedStore,
     file_browser: file_browser::FileBrowser,
+    all_files_memory: all_files::AllFilesMemory,
+    diff_query_caret: SearchCaret,
     selected: usize,
     only_unviewed: bool,
     collapsed: HashSet<String>,
@@ -249,6 +254,8 @@ pub(super) fn run(
         comparison,
         viewed,
         file_browser: Default::default(),
+        all_files_memory: Default::default(),
+        diff_query_caret: Default::default(),
         selected: 0,
         only_unviewed: false,
         collapsed: HashSet::new(),
@@ -687,17 +694,9 @@ impl App {
                         }
                         return false;
                     }
-                    KeyCode::Backspace => {
-                        input.pop();
+                    _ => {
+                        self.diff_query_caret.edit(&mut input, key, 4096);
                     }
-                    KeyCode::Char(c)
-                        if !key.modifiers.contains(KeyModifiers::CONTROL)
-                            && !c.is_control()
-                            && input.len() < 4096 =>
-                    {
-                        input.push(c);
-                    }
-                    _ => {}
                 }
                 self.overlay = Overlay::Search(input);
             }
@@ -710,18 +709,6 @@ impl App {
                     }
                     KeyCode::Up => picker.selected = shifted(picker.selected, -1, count),
                     KeyCode::Down => picker.selected = shifted(picker.selected, 1, count),
-                    KeyCode::Backspace => {
-                        picker.query.pop();
-                        picker.selected = 0;
-                    }
-                    KeyCode::Char(c)
-                        if !key.modifiers.contains(KeyModifiers::CONTROL)
-                            && !c.is_control()
-                            && picker.query.len() < 4096 =>
-                    {
-                        picker.query.push(c);
-                        picker.selected = 0;
-                    }
                     KeyCode::Enter => {
                         if let Some(choice) =
                             matching_refs(&self.refs, &picker.query).get(picker.selected)
@@ -746,7 +733,11 @@ impl App {
                             }
                         }
                     }
-                    _ => {}
+                    _ => {
+                        if picker.caret.edit(&mut picker.query, key, 4096) {
+                            picker.selected = 0;
+                        }
+                    }
                 }
                 self.overlay = Overlay::Branches(picker);
             }
@@ -882,6 +873,7 @@ impl App {
                 self.overlay = Overlay::Branches(Picker {
                     target: 0,
                     query: String::new(),
+                    caret: Default::default(),
                     selected: 0,
                 });
             }
@@ -892,7 +884,10 @@ impl App {
                     selected: 0,
                 };
             }
-            KeyCode::Char('/') => self.overlay = Overlay::Search(self.query.clone()),
+            KeyCode::Char('/') => {
+                self.diff_query_caret = SearchCaret::default();
+                self.overlay = Overlay::Search(self.query.clone());
+            }
             KeyCode::Char('n') => self.search(false, false),
             KeyCode::Char('N') => self.search(true, false),
             KeyCode::Char('u') if !self.file_browser.active => {
@@ -1148,11 +1143,12 @@ impl App {
                 frame.render_widget(block, area);
                 let regions =
                     Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
-                frame.render_widget(
-                    Paragraph::new(format!("/ {}\n空欄で検索を解除 / n:次 N:前", clean(input)))
-                        .wrap(Wrap { trim: false }),
-                    regions[0],
+                let [field, hint] =
+                    Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(regions[0]);
+                draw_search_input(
+                    frame, field, "/ ", input, Some(self.diff_query_caret), "", Style::default(),
                 );
+                frame.render_widget(Paragraph::new("空欄で検索を解除 / n:次 N:前"), hint);
                 self.draw_click_buttons(
                     frame,
                     regions[1],
@@ -1442,17 +1438,16 @@ impl App {
             regions[3],
             &[("戻る", MouseAction::Key(KeyCode::Esc))],
         );
-        frame.render_widget(
-            Paragraph::new(format!(
-                "現在: {}\n検索: {}",
-                short_ref(if picker.target == 0 {
-                    &self.comparison.base
-                } else {
-                    &self.comparison.head
-                }),
-                clean(&picker.query)
-            )),
-            regions[1],
+        let [current, field] =
+            Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(regions[1]);
+        let revision = if picker.target == 0 {
+            &self.comparison.base
+        } else {
+            &self.comparison.head
+        };
+        frame.render_widget(Paragraph::new(format!("現在: {}", short_ref(revision))), current);
+        draw_search_input(
+            frame, field, "検索: ", &picker.query, Some(picker.caret), "", Style::default(),
         );
         let choices = matching_refs(&self.refs, &picker.query);
         if choices.is_empty() {
@@ -1913,6 +1908,8 @@ mod tests {
             },
             viewed,
             file_browser: Default::default(),
+            all_files_memory: Default::default(),
+            diff_query_caret: Default::default(),
             selected: 0,
             only_unviewed: false,
             collapsed: HashSet::new(),
@@ -2059,6 +2056,7 @@ mod tests {
         app.overlay = Overlay::Branches(Picker {
             target: 0,
             query: String::new(),
+            caret: Default::default(),
             selected: 0,
         });
         press(&mut app, KeyCode::Enter);
@@ -2100,6 +2098,7 @@ mod tests {
                     Overlay::Branches(Picker {
                         target: 1,
                         query: String::new(),
+                        caret: Default::default(),
                         selected: 0,
                     }),
                     Overlay::References {

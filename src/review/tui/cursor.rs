@@ -427,6 +427,9 @@ impl App {
         }
     }
     fn code_cursor_visible(&self) -> bool {
+        if self.file_browser.editing {
+            return false;
+        }
         match self.overlay {
             Overlay::None => self.current().is_some() && !self.folder_focused(),
             Overlay::Source(_) => self.focus == Focus::Diff,

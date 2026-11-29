@@ -2,6 +2,20 @@
 use super::file_tree::FileTree;
 use super::*;
 use crate::review::all_files::{self, ContentResults};
+use std::rc::Rc;
+
+// Keep the last search in this App only; never store its origin overlay or write it to disk.
+#[derive(Default)]
+pub(super) struct AllFilesMemory {
+    head: String,
+    tab: usize,
+    queries: [String; 2],
+    carets: [SearchCaret; 2],
+    editing: [bool; 2],
+    selected: [usize; 2],
+    submitted: Option<String>,
+    content: Option<Rc<ContentResults>>,
+}
 
 pub(super) struct AllFiles {
     head: String,
@@ -10,6 +24,7 @@ pub(super) struct AllFiles {
     origin: Box<Overlay>,
     tab: usize,
     queries: [String; 2],
+    carets: [SearchCaret; 2],
     editing: [bool; 2],
     selected: [usize; 2],
     paths: Vec<String>,
@@ -18,7 +33,7 @@ pub(super) struct AllFiles {
     collapsed: HashSet<String>,
     matching: Vec<usize>,
     paths_job: Option<Job<Vec<String>>>,
-    content: Option<ContentResults>,
+    content: Option<Rc<ContentResults>>,
     content_job: Option<(String, Job<ContentResults>)>,
     submitted: Option<String>,
     source_job: Option<(String, u32, Job<String>)>,
@@ -53,6 +68,7 @@ impl AllFiles {
             origin: Box::new(Overlay::None),
             tab: 0,
             queries: Default::default(),
+            carets: Default::default(),
             editing: [true; 2],
             selected: [0, 0],
             paths: Vec::new(),
@@ -80,6 +96,12 @@ impl AllFiles {
         self.collapsed = self.tree.folders();
         self.tree_rows = self.tree.rows(&self.collapsed);
         self.filter_paths();
+        let count = if self.queries[0].is_empty() {
+            self.tree_rows.len()
+        } else {
+            self.matching.len()
+        };
+        self.selected[0] = self.selected[0].min(count.saturating_sub(1));
     }
 
     fn browsing_tree(&self) -> bool {
@@ -170,11 +192,63 @@ impl App {
             return;
         }
         let mut search = AllFiles::new(self);
+        let memory = &self.all_files_memory;
+        if !memory.head.is_empty() {
+            search.tab = memory.tab;
+            search.queries = memory.queries.clone();
+            search.carets = memory.carets;
+            search.editing = memory.editing;
+            if memory.head == search.head {
+                search.selected = memory.selected;
+                search.content = memory.content.clone();
+                search.submitted = memory.submitted.clone();
+            }
+            if search.content.is_none() {
+                search.submitted = None;
+                search.selected[1] = 0;
+                if memory.submitted.as_ref() == Some(&search.queries[1]) {
+                    self.submit_content_search(&mut search);
+                }
+            }
+        }
         search.origin = Box::new(std::mem::replace(&mut self.overlay, Overlay::None));
         self.overlay = Overlay::AllFiles(Box::new(search));
     }
 
+    fn remember_all_files(&mut self, search: &AllFiles) {
+        self.all_files_memory = AllFilesMemory {
+            head: search.head.clone(),
+            tab: search.tab,
+            queries: search.queries.clone(),
+            carets: search.carets,
+            editing: search.editing,
+            selected: [
+                if search.queries[0].is_empty() { 0 } else { search.selected[0] },
+                search.selected[1],
+            ],
+            submitted: search.submitted.clone(),
+            content: search.content.clone(),
+        };
+    }
+
+    fn submit_content_search(&self, search: &mut AllFiles) {
+        let query = search.queries[1].clone();
+        let head = search.head.clone();
+        let repository = self.repository_copy();
+        let (tx, rx) = mpsc::channel();
+        search.submitted = Some(query.clone());
+        search.editing[1] = false;
+        search.error = None;
+        std::thread::spawn(move || {
+            let _ = tx.send(
+                all_files::search_content(&repository, &head, &query).map_err(|e| format!("{e:#}")),
+            );
+        });
+        search.content_job = Some((search.queries[1].clone(), rx));
+    }
+
     pub(super) fn restore_all_files_origin(&mut self, search: Box<AllFiles>) {
+        self.remember_all_files(&search);
         self.focus = search.origin_focus;
         self.overlay = *search.origin;
     }
@@ -206,7 +280,7 @@ impl App {
             let (query, _) = search.content_job.take().unwrap();
             if search.submitted.as_ref() == Some(&query) && search.queries[1] == query {
                 match result {
-                    Ok(content) => search.content = Some(content),
+                    Ok(content) => search.content = Some(Rc::new(content)),
                     Err(error) => {
                         search.submitted = None;
                         search.error = Some(format!("検索できません: {error}"));
@@ -223,6 +297,7 @@ impl App {
             let (path, line, _) = search.source_job.take().unwrap();
             match result {
                 Ok(text) => {
+                    self.remember_all_files(&search);
                     let mut source = Source::new(search.head.clone(), path, line, text);
                     source.all_files = Some(search);
                     self.focus = Focus::Diff;
@@ -279,23 +354,8 @@ impl App {
             }
             KeyCode::Left if search.browsing_tree() => search.tree_control(Some(false)),
             KeyCode::Right if search.browsing_tree() => search.tree_control(Some(true)),
-            KeyCode::Home => search.selected[search.tab] = 0,
-            KeyCode::End => search.selected[search.tab] = search.count().saturating_sub(1),
-            KeyCode::Backspace if editing => {
-                search.queries[search.tab].pop();
-                search.invalidate();
-            }
-            KeyCode::Char(c)
-                if editing
-                    && !key.modifiers.intersects(
-                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
-                    )
-                    && !c.is_control()
-                    && search.queries[search.tab].len() < 4096 =>
-            {
-                search.queries[search.tab].push(c);
-                search.invalidate();
-            }
+            KeyCode::Home if !editing => search.selected[search.tab] = 0,
+            KeyCode::End if !editing => search.selected[search.tab] = search.count().saturating_sub(1),
             KeyCode::Enter => {
                 if search.browsing_tree()
                     && matches!(
@@ -316,26 +376,14 @@ impl App {
                     && !search.queries[1].is_empty()
                     && search.submitted.as_ref() != Some(&search.queries[1])
                 {
-                    let query = search.queries[1].clone();
-                    let head = search.head.clone();
-                    let repository = self.repository_copy();
-                    let (tx, rx) = mpsc::channel();
-                    search.submitted = Some(query.clone());
-                    search.editing[1] = false;
-                    search.error = None;
-                    std::thread::spawn(move || {
-                        let _ = tx.send(
-                            all_files::search_content(&repository, &head, &query)
-                                .map_err(|e| format!("{e:#}")),
-                        );
-                    });
-                    search.content_job = Some((search.queries[1].clone(), rx));
+                    self.submit_content_search(&mut search);
                 } else if editing && !search.browsing_tree() {
                     if !search.queries[search.tab].is_empty() {
                         search.editing[search.tab] = false;
                     }
                 } else if let Some((path, line)) = search.target() {
                     if self.open_all_files_diff(&path, line) {
+                        self.remember_all_files(&search);
                         return;
                     }
                     let head = search.head.clone();
@@ -350,6 +398,12 @@ impl App {
                         );
                     });
                     search.source_job = Some((path, line.unwrap_or(1), rx));
+                }
+            }
+            _ if editing => {
+                let tab = search.tab;
+                if search.carets[tab].edit(&mut search.queries[tab], key, 4096) {
+                    search.invalidate();
                 }
             }
             _ => {}
@@ -415,10 +469,21 @@ impl App {
         .split(area.inner(Margin::new(2, 1)));
         self.draw_click_tabs(frame, regions[0], &["パス", "中身"], search.tab);
         let editing = search.editing[search.tab];
-        let hint = if editing { "入力中" } else { "/:編集" };
-        frame.render_widget(
-            Paragraph::new(format!("検索: {}  [{hint}]", clean(&search.queries[search.tab]))),
+        let hint = if !editing {
+            "j/k:移動  /:編集"
+        } else if search.tab == 0 {
+            "入力中  Enter:確定"
+        } else {
+            "入力中  Enter:検索"
+        };
+        draw_search_input(
+            frame,
             regions[1],
+            "検索: ",
+            &search.queries[search.tab],
+            editing.then_some(search.carets[search.tab]),
+            &format!("  [{hint}]"),
+            Style::default(),
         );
         if !editing {
             self.register_click(regions[1], MouseAction::Key(KeyCode::Char('/')));
@@ -571,6 +636,7 @@ mod tests {
             origin: Box::new(Overlay::None),
             tab: 0,
             queries: Default::default(),
+            carets: Default::default(),
             editing: [true; 2],
             selected: [0, 0],
             paths: vec!["a.rs".into(), "unchanged.rs".into(), "z.rs".into()],
@@ -594,6 +660,68 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_p_restores_the_tab_queries_and_results_in_the_same_session() {
+        let (_fixture, mut app) = super::super::tests::app();
+        let mut state = search(&app);
+        state.tab = 1;
+        state.queries = ["rs".into(), "needle".into()];
+        state.editing[1] = false;
+        state.submitted = Some("needle".into());
+        state.content = Some(Rc::new(ContentResults {
+            hits: vec![ContentHit {
+                path: "a.rs".into(),
+                line: 12,
+                text: "needle".into(),
+            }],
+            truncated: false,
+        }));
+        app.overlay = Overlay::AllFiles(Box::new(state));
+        press(&mut app, KeyCode::Enter); // Opens the existing diff and dismisses the modal.
+        assert!(matches!(app.overlay, Overlay::None));
+        let ctrl_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        assert!(!app.key(ctrl_p));
+        assert!(matches!(&app.overlay, Overlay::AllFiles(state)
+            if state.tab == 1 && state.queries == ["rs", "needle"]
+                && state.target() == Some(("a.rs".into(), Some(12)))
+                && !state.editing[1]));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.key(ctrl_p));
+        assert!(matches!(&app.overlay, Overlay::AllFiles(state) if state.tab == 0));
+    }
+
+    #[test]
+    fn command_delete_uses_the_caret_in_file_search_and_updates_the_matches() {
+        let (_fixture, mut app) = super::super::tests::app();
+        app.overlay = Overlay::AllFiles(Box::new(search(&app)));
+        for c in "日本語a.rs".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Left);
+        }
+        assert!(!app.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::SUPER)));
+        assert!(matches!(&app.overlay, Overlay::AllFiles(state)
+            if state.queries[0] == "a.rs" && state.target() == Some(("a.rs".into(), None))));
+    }
+
+    #[test]
+    fn committed_japanese_query_can_be_confirmed_for_jk_navigation() {
+        let (_fixture, mut app) = super::super::tests::app();
+        let mut state = search(&app);
+        state.load_paths(vec!["設定/a.rs".into(), "設定/b.rs".into()]);
+        app.overlay = Overlay::AllFiles(Box::new(state));
+        for c in "設定".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('j'));
+        assert!(matches!(&app.overlay, Overlay::AllFiles(state)
+            if !state.editing[0] && state.queries[0] == "設定"
+                && state.target() == Some(("設定/b.rs".into(), None))));
+    }
+
+    #[test]
     fn mouse_row_selection_is_bounded_to_the_active_tab() {
         let (_fixture, app) = super::super::tests::app();
         let mut state = search(&app);
@@ -604,14 +732,14 @@ mod tests {
         assert_eq!(state.active_tab(), 1);
         state.select_row(usize::MAX);
         assert_eq!(state.selected, [2, 0]);
-        state.content = Some(ContentResults {
+        state.content = Some(Rc::new(ContentResults {
             hits: vec![ContentHit {
                 path: "unchanged.rs".into(),
                 line: 1,
                 text: "needle".into(),
             }],
             truncated: false,
-        });
+        }));
         state.select_row(usize::MAX);
         assert_eq!(state.target(), Some(("unchanged.rs".into(), Some(1))));
     }
@@ -833,7 +961,7 @@ mod tests {
         state.queries[1] = "needle".into();
         state.submitted = Some("needle".into());
         state.selected[1] = 1;
-        state.content = Some(ContentResults {
+        state.content = Some(Rc::new(ContentResults {
             hits: vec![
                 ContentHit {
                     path: "unchanged.rs".into(),
@@ -847,7 +975,7 @@ mod tests {
                 },
             ],
             truncated: true,
-        });
+        }));
         let (tx, rx) = mpsc::channel();
         state.source_job = Some(("unchanged.rs".into(), 3, rx));
         tx.send(Ok("one\ntwo\nneedle\n".into())).unwrap();
@@ -952,8 +1080,10 @@ mod tests {
         app.overlay = Overlay::Source(source);
         for open_result in [false, true] {
             assert!(!app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)));
-            press(&mut app, KeyCode::Tab);
-            press(&mut app, KeyCode::Char('x'));
+            if !open_result {
+                press(&mut app, KeyCode::Tab);
+                press(&mut app, KeyCode::Char('x'));
+            }
             assert!(!app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)));
             assert!(
                 matches!(&app.overlay, Overlay::AllFiles(search) if search.tab == 1 && search.queries[1] == "x")
