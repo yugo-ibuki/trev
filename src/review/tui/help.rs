@@ -112,6 +112,21 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "起動オプション",
+        &[
+            ("trev", "現在のディレクトリのリポジトリを開く"),
+            ("--repo <PATH>", "開くリポジトリの場所。省略時は現在のディレクトリ"),
+            (
+                "--base <REF>",
+                "比較元のブランチ・コミット。省略時は origin/HEAD、origin/main、main、master の順で HEAD と異なるものを探し、なければ HEAD^",
+            ),
+            ("--head <REF>", "レビュー対象のブランチ・コミット。省略時は HEAD"),
+            ("-h / --help", "ターミナルに起動オプションを表示"),
+            ("-V / --version", "バージョンを表示"),
+            ("使用例", "trev --repo ~/src/app --base main --head HEAD"),
+        ],
+    ),
+    (
         "閉じる",
         &[(
             "q / Ctrl+C",
@@ -241,6 +256,24 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_lists_every_explicit_cli_option() {
+        use clap::CommandFactory;
+
+        let (_, options) = SECTIONS
+            .iter()
+            .find(|(title, _)| *title == "起動オプション")
+            .unwrap();
+        let cli = crate::Cli::command();
+        for flag in cli.get_arguments().filter_map(|arg| arg.get_long()) {
+            let label = format!("--{flag} ");
+            assert!(
+                options.iter().any(|(keys, _)| keys.starts_with(&label)),
+                "{flag}"
+            );
+        }
+    }
 
     #[test]
     fn help_leaves_blank_rows_inside_the_top_and_bottom_borders() {
