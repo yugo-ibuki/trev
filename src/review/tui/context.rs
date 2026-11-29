@@ -371,6 +371,7 @@ impl App {
         let e = self.expanded.as_mut().unwrap();
         e.full = !e.full;
         e.rebuild();
+        self.focus = Focus::Diff;
         self.cursor = Default::default();
         self.diff_offset = anchor
             .and_then(|(old, new)| {
@@ -498,6 +499,23 @@ mod tests {
     }
 
     #[test]
+    fn opening_full_view_from_file_list_makes_jk_move_the_code_cursor() {
+        use super::super::tests::press;
+
+        let (_fixture, mut app) = expanded();
+        app.focus = Focus::Files;
+        press(&mut app, KeyCode::Char('a'));
+        assert!(app.focus == Focus::Diff);
+        assert!(app.expanded.as_ref().unwrap().is_full());
+
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.cursor.position.unwrap().row, 1);
+        assert_eq!(app.current(), Some(0));
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.cursor.position.unwrap().row, 0);
+    }
+
+    #[test]
     fn code_title_identifies_the_active_view_independently_of_focus() {
         use super::super::tests::press;
         use ratatui::backend::TestBackend;
@@ -524,7 +542,9 @@ mod tests {
         app.expand_gap(0, false, true);
         check(&mut app, "[差分]a.rs", Some("全体を表示"));
         press(&mut app, KeyCode::Char('a'));
-        check(&mut app, "[全体＋差分]a.rs", Some("差分に戻る"));
+        check(&mut app, "[全体＋差分]a.rs[操作中]", Some("差分に戻る"));
+        press(&mut app, KeyCode::Tab);
+        check(&mut app, "[全体＋差分]a.rs旧行/新行", None);
         press(&mut app, KeyCode::Tab);
         check(&mut app, "[全体＋差分]a.rs[操作中]", None);
         press(&mut app, KeyCode::Char('s'));
