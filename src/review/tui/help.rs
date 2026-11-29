@@ -1,0 +1,262 @@
+//! Group related shortcuts and keep keys visually separate from explanations.
+use super::*;
+
+const SECTIONS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "レビューとファイル一覧",
+        &[
+            (
+                "Tab / Esc",
+                "左右の操作先を切替 / 左ペインへ戻る（選択中はまず選択解除）",
+            ),
+            ("j / k, ↑ / ↓", "ファイルを移動。↑ / ↓ はフォルダ行も選択"),
+            (
+                "Enter, ← / →",
+                "フォルダの開閉、ファイルを開く。ファイル行で ← は親フォルダへ",
+            ),
+            (
+                "f / p",
+                "差分のみ・全ファイルを切替 / パス絞り込み（入力中の Ctrl+U でクリア）",
+            ),
+            (
+                "Space / u",
+                "確認済みを切替（即時保存） / 未確認の変更だけ表示",
+            ),
+            ("a", "差分のみ / 差分の印つきでファイル全体を表示"),
+            (
+                "e / E, ze / zE",
+                "左ペインでは e / E、コードでは ze / zE で省略区間を20行 / 全行表示",
+            ),
+            (
+                "b / C",
+                "左ペインでは b、コードでは C で比較対象の base / head を選択",
+            ),
+            (
+                "Alt+← / Alt+→",
+                "ファイル一覧の幅を調整。境界をドラッグしても調整できる",
+            ),
+        ],
+    ),
+    (
+        "検索・定義・参照",
+        &[
+            (
+                "/ / n / N",
+                "差分の文字列検索 / 次・前の一致。空欄で Enter を押すと解除",
+            ),
+            (
+                "Ctrl+P",
+                "ファイル検索。Tab でパス / 中身、Enter で検索 / 開く",
+            ),
+            (
+                "gd / gr",
+                "カーソル位置の定義 / 使用箇所。クリック / Shift+クリックでも検索",
+            ),
+            ("d / R", "名前を入力して定義 / 使用箇所を検索"),
+            (
+                "s",
+                "コード内の名前を選ぶ。↑↓ で行、←→ で名前、Enter で定義、R で使用箇所",
+            ),
+            ("r", "参照元 / 参照先。Tab で方向切替、Enter でソースを開く"),
+            ("gb", "現在行の変更者・時刻・コミットを表示 / 非表示"),
+            (
+                "j / k, /, Tab",
+                "名前検索では結果移動 / 検索語の編集 / 定義と使用箇所の切替",
+            ),
+            (
+                "Enter / Esc",
+                "検索結果を開く / 前の画面へ。ファイル検索から開いたソースでは q で検索結果へ戻る",
+            ),
+        ],
+    ),
+    (
+        "コードの移動",
+        &[
+            ("h / j / k / l", "文字・行を移動。数字を添えると繰り返し"),
+            ("↑↓ / ←→", "上下 / 左右にスクロール"),
+            (
+                "w / b / e, W / B / E",
+                "次の単語 / 前の単語 / 単語の末尾。大文字は空白区切り",
+            ),
+            ("0 / ^ / $", "行頭 / 最初の文字 / 行末"),
+            (
+                "gg / G, Home / End",
+                "先頭 / 末尾。数字 + gg / G で表示中のソース行番号へ",
+            ),
+            ("Ctrl+J / Ctrl+K", "20行ずつ下 / 上に移動"),
+            ("Ctrl+D / Ctrl+U", "半画面ずつ下 / 上に移動"),
+            (
+                "Ctrl+F / Ctrl+B",
+                "1画面ずつ下 / 上に移動。PageDown / PageUp でもスクロール",
+            ),
+            ("H / M / L", "画面内の上 / 中央 / 下へ移動"),
+            (
+                "f / F, t / T",
+                "行内で指定文字へ / その手前へ。; と , で同方向 / 逆方向に反復",
+            ),
+        ],
+    ),
+    (
+        "選択とコピー",
+        &[
+            ("v / V", "文字 / 行を選択。移動で選択範囲を伸縮、Esc で解除"),
+            (
+                "iw / aw, iW / aW",
+                "単語を選択。a は周囲の空白も含め、大文字は空白区切り",
+            ),
+            ("y / ⌘C", "選択範囲をコピー。成功時は選択の先頭へ"),
+            (
+                "yy, yiw / yaw",
+                "行 / 単語をコピー。yiW / yaW は空白区切りの単語",
+            ),
+        ],
+    ),
+    (
+        "閉じる",
+        &[(
+            "q / Ctrl+C",
+            "レビューを終了。Ctrl+C はどの画面からでも終了",
+        )],
+    ),
+];
+
+fn wrap_help(text: &str, width: u16) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut used = 0;
+    let mut buf = [0; 4];
+    for character in text.chars() {
+        let encoded = character.encode_utf8(&mut buf);
+        let cells = Span::raw(&*encoded).width();
+        if used + cells > usize::from(width) && !line.is_empty() {
+            lines.push(Line::raw(std::mem::take(&mut line)));
+            used = 0;
+        }
+        if cells <= usize::from(width) {
+            line.push(character);
+            used += cells;
+        }
+    }
+    lines.push(Line::raw(line));
+    lines
+}
+
+fn help_lines(width: u16) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let key_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let heading = Style::default()
+        .fg(Color::LightYellow)
+        .add_modifier(Modifier::BOLD);
+    // Stack keys above their explanations rather than squeezing two columns at narrow widths.
+    let columns = width >= 48;
+    let description_column = 24;
+    for (title, rows) in SECTIONS {
+        if !lines.is_empty() {
+            lines.push(Line::default());
+        }
+        lines.extend(
+            wrap_help(title, width)
+                .into_iter()
+                .map(|line| line.style(heading)),
+        );
+        lines.push(Line::default());
+        for &(keys, description) in *rows {
+            let key_width = Span::raw(keys).width();
+            if columns && key_width + 2 <= usize::from(description_column) {
+                let descriptions = wrap_help(description, width - description_column);
+                for (i, line) in descriptions.into_iter().enumerate() {
+                    let mut spans = Vec::new();
+                    if i == 0 {
+                        spans.push(Span::styled(keys, key_style));
+                    }
+                    let used = if i == 0 { key_width } else { 0 };
+                    spans.push(Span::raw(
+                        " ".repeat(usize::from(description_column) - used),
+                    ));
+                    spans.extend(line.spans);
+                    lines.push(Line::from(spans));
+                }
+            } else {
+                lines.extend(
+                    wrap_help(keys, width)
+                        .into_iter()
+                        .map(|line| line.style(key_style)),
+                );
+                let indent = if width >= 6 { 2 } else { 0 };
+                lines.extend(
+                    wrap_help(description, width.saturating_sub(indent))
+                        .into_iter()
+                        .map(|mut line| {
+                            line.spans
+                                .insert(0, Span::raw(" ".repeat(usize::from(indent))));
+                            line
+                        }),
+                );
+            }
+        }
+    }
+    lines
+}
+
+impl App {
+    pub(super) fn draw_help(&mut self, frame: &mut Frame, offset: u16) {
+        let area = popup(frame.area(), 92, 90);
+        frame.render_widget(Clear, area);
+        let block = panel("操作ヘルプ", true);
+        let inner = block.inner(area);
+        let padded = inner.inner(if inner.width >= 12 {
+            Margin::new(2, 0)
+        } else {
+            Margin::new(0, 0)
+        });
+        let [body, footer] =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(padded);
+        let lines = help_lines(body.width);
+        self.help_page = body.height.max(1);
+        self.help_max = lines
+            .len()
+            .saturating_sub(usize::from(body.height))
+            .min(u16::MAX as usize) as u16;
+        frame.render_widget(block, area);
+        frame.render_widget(
+            Paragraph::new(lines).scroll((offset.min(self.help_max), 0)),
+            body,
+        );
+        self.draw_click_buttons(frame, footer, &[("閉じる", MouseAction::Key(KeyCode::Esc))]);
+        if footer.width >= 36 {
+            let controls = Rect::new(footer.x + 10, footer.y, footer.width - 10, footer.height);
+            frame.render_widget(
+                Paragraph::new("j/k・↑↓:移動  Esc:閉じる").style(Style::default().fg(Color::Gray)),
+                controls,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_separates_sections_and_aligns_descriptions_without_clipping() {
+        let lines = help_lines(80);
+        assert_eq!(lines[0].spans[0].content, "レビューとファイル一覧");
+        assert_eq!(lines[1].width(), 0);
+        assert_eq!(lines[2].spans[0].content, "Tab / Esc");
+        assert_eq!(lines[2].spans[0].style.fg, Some(Color::Cyan));
+        assert!(lines[2].spans[2].content.starts_with("左右の操作先"));
+        let search = lines
+            .iter()
+            .position(|line| line.to_string() == "検索・定義・参照")
+            .unwrap();
+        assert_eq!(lines[search - 1].width(), 0);
+        assert_eq!(lines[search + 1].width(), 0);
+        for width in [18, 48, 80] {
+            assert!(help_lines(width)
+                .iter()
+                .all(|line| line.width() <= usize::from(width)));
+        }
+    }
+}
