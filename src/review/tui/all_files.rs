@@ -66,7 +66,7 @@ impl AllFiles {
             head,
             origin_focus: app.focus,
             origin: Box::new(Overlay::None),
-            tab: 0,
+            tab: 1,
             queries: Default::default(),
             carets: Default::default(),
             editing: [true; 2],
@@ -840,7 +840,7 @@ mod tests {
         let (_fixture, mut app) = super::super::tests::app();
         app.focus = Focus::Files;
         assert!(!app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)));
-        assert!(matches!(app.overlay, Overlay::AllFiles(_)));
+        assert!(matches!(&app.overlay, Overlay::AllFiles(search) if search.tab == 1));
         app.overlay = Overlay::AllFiles(Box::new(search(&app)));
         for c in "UNCHANGED".chars() {
             press(&mut app, KeyCode::Char(c));
@@ -1081,7 +1081,6 @@ mod tests {
         for open_result in [false, true] {
             assert!(!app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)));
             if !open_result {
-                press(&mut app, KeyCode::Tab);
                 press(&mut app, KeyCode::Char('x'));
             }
             assert!(!app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)));
