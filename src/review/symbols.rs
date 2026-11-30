@@ -6,7 +6,7 @@ use anyhow::{bail, Result};
 
 use super::all_files::{self, ContentResults};
 use super::git::Repository;
-use super::references;
+use super::{references, test_paths};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum SymbolMode {
@@ -20,6 +20,7 @@ pub(super) fn find(
     from_path: &str,
     symbol: &str,
     mode: SymbolMode,
+    exclude_tests: bool,
 ) -> Result<ContentResults> {
     if !valid_identifier(symbol) {
         bail!("検索する識別子が不正です（文字・数字・_・$ を使用できます）");
@@ -46,7 +47,11 @@ pub(super) fn find(
     let name = binding.as_ref().map_or(symbol, |b| b.0.as_str());
     let target = binding.as_ref().map(|b| b.1.as_str());
     let default_import = binding.as_ref().is_some_and(|b| b.2);
-    let paths = language_paths(from_path);
+    let keep_path = |path: &str| !exclude_tests || !test_paths::is_test_path(path);
+    let mut paths = language_paths(from_path);
+    if exclude_tests {
+        paths.extend(test_paths::exclude_pathspecs());
+    }
     let mut names = vec![name];
     if mode == SymbolMode::Usages && name != symbol {
         names.push(symbol);
@@ -58,6 +63,9 @@ pub(super) fn find(
         .join("|");
     let pattern = format!("(^|[^[:alnum:]_$])({names_pattern})([^[:alnum:]_$]|$)");
     let keep = |path: &str, text: &str| {
+        if !keep_path(path) {
+            return false;
+        }
         let code = code_only(text, path);
         names.iter().any(|name| {
             occurrences(&code, name).any(|offset| {
@@ -75,7 +83,11 @@ pub(super) fn find(
         truncated: false,
     };
     if mode == SymbolMode::Definitions {
-        for path in [target, Some(from_path)].into_iter().flatten() {
+        for path in [target, Some(from_path)]
+            .into_iter()
+            .flatten()
+            .filter(|path| keep_path(path))
+        {
             let scoped = all_files::grep_bounded(
                 repository,
                 &commit,
@@ -96,7 +108,7 @@ pub(super) fn find(
     // default import のローカル名と export 元の名前は一致しない場合がある。
     // 対象1ファイルだけに限定した bounded grep を追加し、無名 default も候補に含める。
     if default_import && mode == SymbolMode::Definitions {
-        if let Some(target) = target {
+        if let Some(target) = target.filter(|path| keep_path(path)) {
             let defaults = all_files::grep_bounded(
                 repository,
                 &commit,
@@ -475,6 +487,7 @@ mod tests {
                 path,
                 name,
                 mode,
+                false,
             )
             .unwrap()
         }
@@ -545,12 +558,40 @@ mod tests {
             "HEAD",
             "src/main.ts",
             "-x|.*",
-            SymbolMode::Usages
+            SymbolMode::Usages,
+            false,
         )
         .is_err());
         assert!(!valid_identifier("1name"));
         assert!(!valid_identifier("foo\nbar"));
         assert!(valid_identifier("_$名前2"));
+    }
+
+    #[test]
+    fn optional_test_scope_excludes_directory_and_filename_matches() {
+        let fixture = Fixture::new(&[
+            ("src/main.ts", "export function run() {}\nrun();\n"),
+            ("tests/use.ts", "run();\n"),
+            ("src/__tests__/helper.ts", "run();\n"),
+            ("src/run.test.ts", "run();\n"),
+            ("src/run.Spec.tsx", "run();\n"),
+            ("src/test_fixture.ts", "export function run() {}\nrun();\n"),
+        ]);
+        let repository = Repository::discover(&fixture.0).unwrap();
+        let commit = repository.resolve("HEAD").unwrap();
+        let mut paths = language_paths("src/main.ts");
+        paths.extend(test_paths::exclude_pathspecs());
+        let raw = all_files::grep_bounded(&repository, &commit, "run", &["-F"], &paths, true, |_, _| true).unwrap();
+        assert_eq!(raw.hits.len(), 2);
+        assert!(raw.hits.iter().all(|hit| hit.path == "src/main.ts"));
+        for (mode, unfiltered) in [(SymbolMode::Usages, 6), (SymbolMode::Definitions, 2)] {
+            let all = find(&repository, "HEAD", "src/main.ts", "run", mode, false).unwrap();
+            assert_eq!(all.hits.len(), unfiltered);
+            let filtered =
+                find(&repository, "HEAD", "src/test_fixture.ts", "run", mode, true).unwrap();
+            assert_eq!(filtered.hits.len(), 1);
+            assert_eq!(filtered.hits[0].path, "src/main.ts");
+        }
     }
 
     #[test]

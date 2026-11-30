@@ -13,6 +13,7 @@ pub(super) struct FileReference {
     pub(super) text: String,
 }
 
+#[cfg(test)]
 pub(super) struct FileReferences {
     pub(super) incoming: Vec<FileReference>,
     pub(super) outgoing: Vec<FileReference>,
@@ -165,6 +166,11 @@ impl ReferenceIndex {
         map.get(path).map(Vec::as_slice).unwrap_or_default()
     }
 
+    pub(super) fn note(&self) -> Option<&str> {
+        self.note.as_deref()
+    }
+
+    #[cfg(test)]
     pub(super) fn for_file(&self, path: &str) -> FileReferences {
         FileReferences {
             incoming: self.incoming.get(path).cloned().unwrap_or_default(),

@@ -234,6 +234,7 @@ struct App {
     refs: Vec<RefChoice>,
     refs_job: Option<Job<Vec<RefChoice>>>,
     indexes: HashMap<String, ReferenceIndex>,
+    exclude_test_refs: bool,
     index_job: Option<(String, Job<ReferenceIndex>)>,
     index_error: Option<String>,
     page_height: usize,
@@ -283,6 +284,7 @@ pub(super) fn run(
         refs: Vec::new(),
         refs_job: None,
         indexes: HashMap::new(),
+        exclude_test_refs: false,
         index_job: None,
         index_error: None,
         page_height: 10,
@@ -761,16 +763,21 @@ impl App {
             } => {
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('q') => return false,
+                    _ if is_test_filter_key(key, true) => {
+                        self.exclude_test_refs = !self.exclude_test_refs;
+                        selected = 0;
+                    }
                     KeyCode::Tab | KeyCode::BackTab => {
                         tab = 1 - tab;
                         selected = 0;
                     }
                     KeyCode::Up | KeyCode::Char('k') => selected = selected.saturating_sub(1),
                     KeyCode::Down | KeyCode::Char('j') => {
-                        selected = shifted(selected, 1, self.references(tab).len());
+                        selected = shifted(selected, 1, self.references(tab).count());
                     }
                     KeyCode::Enter => {
-                        if let Some(reference) = self.references(tab).get(selected) {
+                        let reference = self.references(tab).nth(selected);
+                        if let Some(reference) = reference {
                             if let Some(file) = self.current() {
                                 let (commit, _) =
                                     self.comparison.files[file].source(&self.comparison);
@@ -979,14 +986,14 @@ impl App {
         false
     }
 
-    fn references(&self, tab: usize) -> &[FileReference] {
-        let Some(file) = self.current() else {
-            return &[];
-        };
-        let (commit, path) = self.comparison.files[file].source(&self.comparison);
-        self.indexes
-            .get(commit)
-            .map_or(&[], |index| index.rows(path, tab))
+    fn references(&self, tab: usize) -> impl Iterator<Item = &FileReference> {
+        let rows = self.current().and_then(|file| {
+            let (commit, path) = self.comparison.files[file].source(&self.comparison);
+            self.indexes.get(commit).map(|index| index.rows(path, tab))
+        });
+        rows.unwrap_or_default()
+            .iter()
+            .filter(|row| !self.exclude_test_refs || !super::test_paths::is_test_path(&row.path))
     }
 
     fn can_resize_panes(&self) -> bool {
@@ -1514,7 +1521,7 @@ impl App {
         frame.render_widget(
             panel(
                 &format!(
-                    "{}  Tab:切替 ↑↓:選択 Enter:開く Esc:差分へ",
+                    "{}  Tab:切替 j/k:選択 t:テスト除外 Enter:開く Esc:差分へ",
                     if tab == 0 { "参照元" } else { "参照先" }
                 ),
                 true,
@@ -1522,10 +1529,10 @@ impl App {
             area,
         );
         let references = self.current().and_then(|file| {
-            let (commit, path) = self.comparison.files[file].source(&self.comparison);
-            self.indexes.get(commit).map(|index| index.for_file(path))
+            let (commit, _) = self.comparison.files[file].source(&self.comparison);
+            self.indexes.get(commit)
         });
-        let note_height = if references.as_ref().is_some_and(|refs| refs.note.is_some()) {
+        let note_height = if references.and_then(ReferenceIndex::note).is_some() {
             if area.height >= 16 {
                 4
             } else {
@@ -1557,6 +1564,10 @@ impl App {
             regions[3],
             &[
                 ("開く", MouseAction::Key(KeyCode::Enter)),
+                (
+                    test_filter_label(self.exclude_test_refs),
+                    MouseAction::ToggleTestReferences,
+                ),
                 ("戻る", MouseAction::Key(KeyCode::Esc)),
             ],
         );
@@ -1576,7 +1587,7 @@ impl App {
             );
             return;
         };
-        if let Some(note) = references.note.as_deref() {
+        if let Some(note) = references.note() {
             frame.render_widget(
                 Paragraph::new(clean(note))
                     .style(Style::default().fg(Color::Gray))
@@ -1584,25 +1595,21 @@ impl App {
                 regions[1],
             );
         }
-        let list = if tab == 0 {
-            references.incoming
-        } else {
-            references.outgoing
-        };
-        if list.is_empty() {
+        let items: Vec<ListItem> = self
+            .references(tab)
+            .map(|reference| {
+                ListItem::new(format!(
+                    "{}:{}  {}",
+                    clean(&reference.path),
+                    reference.line,
+                    clean(&reference.text)
+                ))
+            })
+            .collect();
+        if items.is_empty() {
             frame.render_widget(Paragraph::new("該当する参照はありません"), result_area);
         } else {
-            let items: Vec<ListItem> = list
-                .iter()
-                .map(|reference| {
-                    ListItem::new(format!(
-                        "{}:{}  {}",
-                        clean(&reference.path),
-                        reference.line,
-                        clean(&reference.text)
-                    ))
-                })
-                .collect();
+            let count = items.len();
             let mut state = ListState::default().with_selected(Some(selected.min(items.len() - 1)));
             frame.render_stateful_widget(
                 List::new(items).highlight_style(selected_style()),
@@ -1612,7 +1619,7 @@ impl App {
             self.register_list_rows(
                 result_area,
                 state.offset(),
-                list.len().saturating_sub(state.offset()),
+                count.saturating_sub(state.offset()),
             );
         }
     }
@@ -1734,6 +1741,20 @@ fn job_result<T>(job: &Job<T>) -> Option<std::result::Result<T, String>> {
         Ok(result) => Some(result),
         Err(TryRecvError::Empty) => None,
         Err(TryRecvError::Disconnected) => Some(Err("読み込み処理が終了しました".into())),
+    }
+}
+
+fn is_test_filter_key(key: KeyEvent, browsing_results: bool) -> bool {
+    key.code == KeyCode::Char('t')
+        && (key.modifiers == KeyModifiers::CONTROL
+            || (browsing_results && key.modifiers == KeyModifiers::NONE))
+}
+
+fn test_filter_label(exclude: bool) -> &'static str {
+    if exclude {
+        "テスト除外:ON"
+    } else {
+        "テスト除外:OFF"
     }
 }
 
@@ -1954,6 +1975,7 @@ mod tests {
             refs: Vec::new(),
             refs_job: None,
             indexes: HashMap::new(),
+            exclude_test_refs: false,
             index_job: None,
             index_error: None,
             page_height: 10,

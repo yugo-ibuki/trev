@@ -10,6 +10,7 @@ pub(super) enum MouseAction {
     BrowserRow(usize),
     Compare,
     History,
+    ToggleTestReferences,
     SelectRow(usize),
     SelectTab(usize),
     MarkRow(usize),
@@ -140,6 +141,9 @@ impl App {
                 self.open_browser_row(index, Focus::Files);
             }
             MouseAction::History => self.history.enabled = !self.history.enabled,
+            MouseAction::ToggleTestReferences => {
+                self.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+            }
             MouseAction::Compare => {
                 self.main_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
             }

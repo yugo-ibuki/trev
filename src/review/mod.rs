@@ -5,6 +5,7 @@ mod git;
 mod highlight;
 mod references;
 mod symbols;
+mod test_paths;
 mod tui;
 mod viewed;
 

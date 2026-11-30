@@ -9,6 +9,8 @@ pub(super) struct Symbols {
     query: String,
     caret: SearchCaret,
     editing: bool,
+    exclude_tests: bool,
+    refresh_scope: bool,
     selected: usize,
     submitted: Option<(SymbolMode, String)>,
     results: Option<ContentResults>,
@@ -103,6 +105,8 @@ impl Symbols {
             query: String::new(),
             caret: SearchCaret::default(),
             editing: true,
+            exclude_tests: false,
+            refresh_scope: false,
             selected: 0,
             submitted: None,
             results: None,
@@ -113,6 +117,7 @@ impl Symbols {
     }
 
     fn invalidate(&mut self) {
+        self.refresh_scope = false;
         self.selected = 0;
         self.submitted = None;
         self.results = None;
@@ -137,6 +142,7 @@ impl App {
         origin: Option<Box<Source>>,
     ) {
         let mut search = Symbols::new(commit, path, mode, origin);
+        search.exclude_tests = self.exclude_test_refs;
         search.query = name;
         self.submit_symbols(&mut search);
         self.overlay = Overlay::Symbols(Box::new(search));
@@ -148,13 +154,15 @@ impl App {
         let path = search.path.clone();
         let query = search.query.clone();
         let mode = search.mode;
+        let exclude_tests = search.exclude_tests;
         let (tx, rx) = mpsc::channel();
+        search.refresh_scope = false;
         search.submitted = Some((mode, query.clone()));
         search.editing = false;
         search.error = None;
         std::thread::spawn(move || {
             let _ = tx.send(
-                symbols::find(&repository, &commit, &path, &query, mode)
+                symbols::find(&repository, &commit, &path, &query, mode, exclude_tests)
                     .map_err(|error| format!("{error:#}")),
             );
         });
@@ -412,6 +420,7 @@ impl App {
             file.source(&self.comparison)
         };
         let mut search = Symbols::new(commit.into(), path.into(), mode, None);
+        search.exclude_tests = self.exclude_test_refs;
         if let Some((_, query)) = selection {
             search.query = query;
         }
@@ -430,6 +439,7 @@ impl App {
             mode,
             Some(Box::new(source)),
         );
+        search.exclude_tests = self.exclude_test_refs;
         if let Some(query) = query {
             search.query = query;
         }
@@ -475,6 +485,10 @@ impl App {
             }
             changed = true;
         }
+        if search.refresh_scope && search.job.is_none() {
+            self.submit_symbols(&mut search);
+            changed = true;
+        }
         self.overlay = Overlay::Symbols(search);
         changed
     }
@@ -486,6 +500,20 @@ impl App {
                     self.overlay = Overlay::Source(*source);
                 }
                 return;
+            }
+            _ if is_test_filter_key(key, !search.editing) => {
+                search.exclude_tests = !search.exclude_tests;
+                self.exclude_test_refs = search.exclude_tests;
+                search.invalidate();
+                if !search.editing && !search.query.is_empty() {
+                    if search.job.is_none() {
+                        self.submit_symbols(&mut search);
+                    } else {
+                        // Drain the previous scope's job before replacing it. Its results
+                        // can't be applied because invalidate() cleared submitted.
+                        search.refresh_scope = true;
+                    }
+                }
             }
             KeyCode::Tab | KeyCode::BackTab => {
                 search.mode = match search.mode {
@@ -649,6 +677,10 @@ impl App {
             regions[3],
             &[
                 (action, MouseAction::Key(KeyCode::Enter)),
+                (
+                    test_filter_label(search.exclude_tests),
+                    MouseAction::ToggleTestReferences,
+                ),
                 ("戻る", MouseAction::Key(KeyCode::Esc)),
             ],
         );
@@ -661,7 +693,7 @@ impl App {
         } else {
             ""
         };
-        frame.render_widget(Paragraph::new(format!("名前と構文による候補です。同名の別要素を含む場合があります。{limit}\nTab:定義/使用箇所 j/k・↑↓:移動 /:検索語を編集 Enter:検索/開く Esc:戻る")).wrap(Wrap { trim: false }), regions[4]);
+        frame.render_widget(Paragraph::new(format!("名前と構文による候補です。同名の別要素を含む場合があります。{limit}\nTab:定義/使用箇所 j/k・↑↓:移動 /:検索語を編集\nt:テスト除外 Enter:検索/開く Esc:戻る")).wrap(Wrap { trim: false }), regions[4]);
     }
 }
 
@@ -1169,6 +1201,38 @@ mod tests {
         assert!(matches!(&app.overlay, Overlay::Symbols(search) if search.query == "needlejk" && search.editing));
         press(&mut app, KeyCode::Enter);
         assert!(matches!(&app.overlay, Overlay::Symbols(search) if !search.editing && search.job.is_some()));
+    }
+
+    #[test]
+    fn toggling_test_scope_refreshes_results_without_accepting_the_previous_job() {
+        let (_fixture, mut app) = super::super::tests::app();
+        let mut search = Symbols::new("headcommit".into(), "a.rs".into(), SymbolMode::Usages, None);
+        search.query = "needle".into();
+        search.editing = false;
+        search.submitted = Some((SymbolMode::Usages, search.query.clone()));
+        let (tx, rx) = mpsc::channel();
+        search.job = Some((SymbolMode::Usages, search.query.clone(), rx));
+        app.overlay = Overlay::Symbols(Box::new(search));
+        press(&mut app, KeyCode::Char('t'));
+        assert!(app.exclude_test_refs);
+        assert!(matches!(&app.overlay, Overlay::Symbols(s) if s.exclude_tests && s.refresh_scope));
+        tx.send(Ok(ContentResults {
+            hits: vec![ContentHit {
+                path: "a.test.rs".into(),
+                line: 1,
+                text: "needle".into(),
+            }],
+            truncated: false,
+        }))
+        .unwrap();
+        assert!(app.poll_symbols());
+        assert!(matches!(&app.overlay, Overlay::Symbols(s)
+            if s.query == "needle" && s.exclude_tests && !s.refresh_scope && s.job.is_some() && s.results.is_none()));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('d'));
+        assert!(matches!(&app.overlay, Overlay::Symbols(s) if s.exclude_tests && s.editing));
+        press(&mut app, KeyCode::Char('t'));
+        assert!(matches!(&app.overlay, Overlay::Symbols(s) if s.query == "t"));
     }
 
     #[test]

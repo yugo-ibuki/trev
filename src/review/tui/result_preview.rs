@@ -60,8 +60,8 @@ impl App {
             Overlay::Symbols(search) => search.preview_target(),
             Overlay::References { tab, selected } => {
                 let file = self.current()?;
-                let (commit, path) = self.comparison.files[file].source(&self.comparison);
-                let row = self.indexes.get(commit)?.rows(path, *tab).get(*selected)?;
+                let (commit, _) = self.comparison.files[file].source(&self.comparison);
+                let row = self.references(*tab).nth(*selected)?;
                 Some(Target::new(commit, &row.path, row.line))
             }
             _ => None,
@@ -253,6 +253,7 @@ mod tests {
         std::fs::write(root.join("first.ts"), "export const first = 1;\n").unwrap();
         std::fs::write(root.join("second.ts"), "export const second = 2;\n").unwrap();
         std::fs::write(root.join("caller.ts"), "import './main';\n").unwrap();
+        std::fs::write(root.join("caller.test.ts"), "import './main';\n").unwrap();
         git(&["add", "."]);
         git(&[
             "-c",
@@ -325,6 +326,12 @@ mod tests {
             }
         ));
         assert!(!render(&mut app).contains("FIRST_ONLY"));
+        assert!(render(&mut app).contains("caller.test.ts"));
+        app.activate_mouse_control(MouseAction::ToggleTestReferences);
+        let text = render(&mut app);
+        assert!(text.contains("caller.ts"));
+        assert!(!text.contains("caller.test.ts"));
+        assert_eq!(app.result_preview_target().unwrap().key.path, "caller.ts");
         // The actual rendered open action reuses Enter and the immutable committed source.
         let action = app
             .mouse_targets
