@@ -95,6 +95,7 @@ enum CodeView {
     Diff,
     FullDiff,
     Source,
+    HeadSource,
 }
 
 struct Picker {
@@ -129,6 +130,7 @@ struct Source {
     all_files: Option<Box<AllFiles>>,
     return_focus: Option<Focus>,
     from_browser: bool,
+    from_diff: bool,
     path: String,
     lines: Vec<String>,
     offset: usize,
@@ -159,6 +161,7 @@ impl Source {
             all_files: None,
             return_focus: None,
             from_browser: false,
+            from_diff: false,
             path,
             lines,
             offset: matched,
@@ -167,6 +170,14 @@ impl Source {
             colors: None,
             colors_job,
             cursor: Default::default(),
+        }
+    }
+
+    fn code_view(&self) -> CodeView {
+        if self.from_diff {
+            CodeView::HeadSource
+        } else {
+            CodeView::Source
         }
     }
 }
@@ -236,6 +247,7 @@ struct App {
     mouse_down: Option<(u16, u16, mouse::MouseHit)>,
     expanded: Option<context::Expanded>,
     context_job: Option<Job<context::Expanded>>,
+    head_source_job: Option<(ColorKey, Job<String>)>,
     context_attempt: Option<ColorKey>,
     context_history: HashMap<ColorKey, context::OpenedContext>,
     mouse_targets: std::cell::RefCell<Vec<(Rect, MouseAction)>>,
@@ -284,6 +296,7 @@ pub(super) fn run(
         mouse_down: None,
         expanded: None,
         context_job: None,
+        head_source_job: None,
         context_attempt: None,
         context_history: HashMap::new(),
         mouse_targets: Default::default(),
@@ -439,6 +452,7 @@ impl App {
 
     fn poll_jobs(&mut self) -> bool {
         let mut changed = self.poll_context();
+        changed |= self.poll_head_source();
         changed |= self.poll_blame();
         if let Some(result) = self.refs_job.as_ref().and_then(job_result) {
             changed = true;
@@ -798,6 +812,10 @@ impl App {
                         self.open_source_symbols(source, SymbolMode::Usages);
                         return false;
                     }
+                    KeyCode::Char('A') if source.from_diff => {
+                        self.focus = Focus::Diff;
+                        return false;
+                    }
                     KeyCode::Esc | KeyCode::Char('q') => {
                         if source.from_browser {
                             if key.code == KeyCode::Esc || self.focus == Focus::Diff {
@@ -853,6 +871,7 @@ impl App {
             KeyCode::Char('e') => self.expand_visible_gap(false),
             KeyCode::Char('E') => self.expand_visible_gap(true),
             KeyCode::Char('a') => self.toggle_full_file(),
+            KeyCode::Char('A') => self.open_head_source(),
             KeyCode::Char('d') => self.open_diff_symbols(SymbolMode::Definitions),
             KeyCode::Char('R') => self.open_diff_symbols(SymbolMode::Usages),
             KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -1018,7 +1037,8 @@ impl App {
             Paragraph::new(title).style(Style::default().fg(Color::Cyan)),
             sections[0],
         );
-        if matches!(self.overlay, Overlay::None) || self.browser_source() {
+        let head_source_open = matches!(&self.overlay, Overlay::Source(source) if source.from_diff);
+        if matches!(self.overlay, Overlay::None) || self.browser_source() || head_source_open {
             let controls = Rect::new(sections[0].x, sections[0].y + 2, sections[0].width, 1)
                 .intersection(sections[0]);
             let next_mode = if self.file_browser.active {
@@ -1026,11 +1046,26 @@ impl App {
             } else {
                 "全ファイル"
             };
-            let mut buttons = vec![
-                (next_mode, MouseAction::ToggleFileBrowser),
-                ("パス絞り込み", MouseAction::PathFilter),
-            ];
+            let mut buttons = if head_source_open {
+                vec![("差分に戻る", MouseAction::Key(KeyCode::Char('A')))]
+            } else {
+                vec![
+                    (next_mode, MouseAction::ToggleFileBrowser),
+                    ("パス絞り込み", MouseAction::PathFilter),
+                ]
+            };
             if matches!(self.overlay, Overlay::None) {
+                if let Some(expanded) = self.current().and_then(|i| self.expanded_file(i)) {
+                    let label = if expanded.is_full() {
+                        "差分に戻る"
+                    } else {
+                        "全体を表示"
+                    };
+                    buttons.push((label, MouseAction::Key(KeyCode::Char('a'))));
+                }
+                if self.current().is_some_and(|i| self.comparison.files[i].status != 'D') {
+                    buttons.push(("ソースのみ", MouseAction::Key(KeyCode::Char('A'))));
+                }
                 buttons.extend([
                     ("比較", MouseAction::Compare),
                     ("参照", MouseAction::Key(KeyCode::Char('r'))),
@@ -1044,14 +1079,6 @@ impl App {
                         MouseAction::History,
                     ),
                 ]);
-                if let Some(expanded) = self.current().and_then(|i| self.expanded_file(i)) {
-                    let label = if expanded.is_full() {
-                        "差分に戻る"
-                    } else {
-                        "全体を表示"
-                    };
-                    buttons.push((label, MouseAction::Key(KeyCode::Char('a'))));
-                }
             }
             buttons.push(("ファイル検索", MouseAction::AllFiles));
             self.draw_click_buttons(frame, controls, &buttons);
@@ -1082,7 +1109,7 @@ impl App {
             let (text, color) = self.error.as_ref().map_or_else(
                 || {
                     (
-                        if self.browser_loading_source() {
+                        if self.browser_loading_source() || self.head_source_job.is_some() {
                             "ソースを読み込み中…".into()
                         } else if matches!(self.overlay, Overlay::SymbolPicker(_)) {
                             "↑↓ 行 / ←→ 名前 / Enter 定義 / R 使用箇所 / Esc 戻る".into()
@@ -1603,7 +1630,7 @@ impl App {
             .map(|search| format!(" 検索語: {}", clean(search.query())))
             .unwrap_or_default();
         let block = code_panel(
-            CodeView::Source,
+            source.code_view(),
             &format!(
                 "{}{query}{} s:名前を選ぶ d:定義 R:使用箇所 j/k ↑↓:移動 Esc:{}",
                 source.path,
@@ -1614,6 +1641,8 @@ impl App {
                 },
                 if source.from_browser {
                     "全ファイルへ"
+                } else if source.from_diff {
+                    "差分へ"
                 } else if source.symbols.is_some() {
                     "名前検索へ"
                 } else if source.all_files.is_some() || source.return_focus.is_some() {
@@ -1635,7 +1664,7 @@ impl App {
             .skip(source.offset)
             .take(inner.height as usize)
             .map(|(index, text)| {
-                let style = if index == source.matched {
+                let style = if !source.from_diff && index == source.matched {
                     Style::default()
                         .bg(Color::DarkGray)
                         .add_modifier(Modifier::UNDERLINED)
@@ -1746,6 +1775,7 @@ fn code_panel(view: CodeView, title: &str, focused: bool) -> Block<'static> {
         CodeView::Diff => ("[差分]", Color::Cyan),
         CodeView::FullDiff => ("[全体＋差分]", Color::LightYellow),
         CodeView::Source => ("[ファイル全体]", Color::LightGreen),
+        CodeView::HeadSource => ("[ソースのみ]", Color::LightGreen),
     };
     bordered_panel(focused).title(Line::from(vec![
         Span::styled(
@@ -1937,6 +1967,7 @@ mod tests {
             mouse_down: None,
             expanded: None,
             context_job: None,
+            head_source_job: None,
             context_attempt: None,
             context_history: HashMap::new(),
             mouse_targets: Default::default(),
@@ -2024,6 +2055,7 @@ mod tests {
             all_files: None,
             return_focus: None,
             from_browser: false,
+            from_diff: false,
             path: "a.rs".into(),
             lines: vec!["source".into()],
             offset: 0,
@@ -2110,6 +2142,7 @@ mod tests {
                         all_files: None,
                         return_focus: None,
                         from_browser: false,
+                        from_diff: false,
                         path: "control\x1b.rs".into(),
                         lines: vec!["text".into()],
                         offset: 0,
@@ -2262,6 +2295,7 @@ mod tests {
             all_files: None,
             return_focus: None,
             from_browser: false,
+            from_diff: false,
             path: "a.rs".into(),
             lines: vec!["fn main() {}".into()],
             offset: 0,

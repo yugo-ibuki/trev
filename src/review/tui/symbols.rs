@@ -273,11 +273,10 @@ impl App {
 
     pub(super) fn draw_symbol_picker(&self, frame: &mut Frame, picker: &SymbolPicker, area: Rect) {
         frame.render_widget(Clear, area);
-        let view = if picker.origin.is_some() {
-            CodeView::Source
-        } else {
-            self.diff_view(self.current())
-        };
+        let view = picker.origin.as_deref().map_or_else(
+            || self.diff_view(self.current()),
+            Source::code_view,
+        );
         frame.render_widget(code_panel(view, "名前を選ぶ", true), area);
         let regions = Layout::vertical([
             Constraint::Length(2),

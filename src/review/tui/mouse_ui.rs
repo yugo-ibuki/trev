@@ -133,7 +133,12 @@ impl App {
             MouseAction::AllFiles => self.open_all_files(),
             MouseAction::ToggleFileBrowser => self.toggle_file_browser(),
             MouseAction::PathFilter => self.start_path_filter(),
-            MouseAction::BrowserRow(index) => self.open_browser_row(index, Focus::Files),
+            MouseAction::BrowserRow(index) => {
+                if matches!(&self.overlay, Overlay::Source(source) if source.from_diff) {
+                    self.overlay = Overlay::None;
+                }
+                self.open_browser_row(index, Focus::Files);
+            }
             MouseAction::History => self.history.enabled = !self.history.enabled,
             MouseAction::Compare => {
                 self.main_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));

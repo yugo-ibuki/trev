@@ -354,6 +354,94 @@ impl App {
             self.expand_gap(row, all, top);
         }
     }
+    pub(super) fn open_head_source(&mut self) {
+        let Some(index) = self.current() else { return };
+        let file = &self.comparison.files[index];
+        if file.status == 'D' {
+            self.error = Some("比較先にはこのファイルがありません（削除済み）".into());
+            return;
+        }
+        if let Some(expanded) = self.expanded_file(index) {
+            // Context expansion already fetched the exact head snapshot.
+            let text = expanded.source.join("\n");
+            self.head_source_job = None;
+            self.show_head_source(index, text);
+            return;
+        }
+        let key = self.original_color_key(index);
+        if self
+            .head_source_job
+            .as_ref()
+            .is_some_and(|(pending, _)| pending == &key)
+        {
+            return;
+        }
+        let repository = self.repository_copy();
+        let commit = key.head.clone();
+        let path = file.new_path.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(
+                repository
+                    .file_text(&commit, &path)
+                    .map_err(|e| format!("{e:#}")),
+            );
+        });
+        self.head_source_job = Some((key, rx));
+    }
+
+    pub(super) fn poll_head_source(&mut self) -> bool {
+        let Some((key, _)) = &self.head_source_job else {
+            return false;
+        };
+        let index = self.current().filter(|&i| {
+            matches!(self.overlay, Overlay::None) && self.original_color_key(i) == *key
+        });
+        let Some(index) = index else {
+            self.head_source_job = None;
+            return true;
+        };
+        let Some(result) = self
+            .head_source_job
+            .as_ref()
+            .and_then(|(_, job)| job_result(job))
+        else {
+            return false;
+        };
+        self.head_source_job = None;
+        match result {
+            Ok(text) => self.show_head_source(index, text),
+            Err(error) => self.error = Some(format!("比較先のソースを開けません: {error}")),
+        }
+        true
+    }
+
+    fn show_head_source(&mut self, index: usize, text: String) {
+        let rows = &self.display_file(index).lines;
+        let row = self
+            .cursor
+            .position
+            .map_or(self.diff_offset, |p| p.row)
+            .min(rows.len());
+        // A deleted or header row has no exact head line; start at the closest
+        // following line, or fall back to an earlier line at EOF.
+        let line = rows[row..]
+            .iter()
+            .find_map(|row| row.new_line)
+            .or_else(|| rows[..row].iter().rev().find_map(|row| row.new_line))
+            .unwrap_or(1);
+        let mut source = Source::new(
+            self.comparison.head_commit.clone(),
+            self.comparison.files[index].new_path.clone(),
+            line,
+            text,
+        );
+        source.from_diff = true;
+        source.return_focus = Some(Focus::Diff);
+        self.overlay = Overlay::Source(source);
+        self.focus = Focus::Diff;
+    }
+
     pub(super) fn toggle_full_file(&mut self) {
         let Some(index) = self.current() else { return };
         if !self
@@ -496,6 +584,70 @@ mod tests {
         assert_eq!(app.comparison.files[0].digest, "digest");
         super::super::tests::press(&mut app, KeyCode::Char('a'));
         assert_eq!(app.display_file(0).lines.len(), partial);
+    }
+
+    #[test]
+    fn head_source_shows_only_head_contents_and_returns_to_the_previous_diff() {
+        use super::super::tests::press;
+        use ratatui::backend::TestBackend;
+
+        let (_fixture, mut app) = expanded();
+        app.focus = Focus::Files;
+        press(&mut app, KeyCode::Char('a'));
+        let row = app
+            .display_file(0)
+            .lines
+            .iter()
+            .position(|line| line.kind == LineKind::Removed)
+            .unwrap();
+        app.cursor.position = Some(cursor::Position { row, byte: 0 });
+        app.diff_offset = row;
+        assert!(app.expanded.as_ref().unwrap().is_full());
+        press(&mut app, KeyCode::Char('A'));
+        assert!(matches!(&app.overlay, Overlay::Source(source)
+            if source.from_diff && source.commit == "headcommit" && source.path == "a.rs"
+            && source.lines.len() == 155 && source.lines.first().unwrap() == "line1"
+            && source.lines[51] == "line52" && !source.lines.iter().any(|line| line == "old")
+            && source.offset == 51));
+        assert!(app.focus == Focus::Diff);
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        let buffer = terminal.draw(|frame| app.draw(frame)).unwrap().buffer;
+        let text: String = buffer
+            .content
+            .iter()
+            .flat_map(|cell| cell.symbol().chars())
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(text.contains("[ソースのみ]a.rs[操作中]"));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('A'));
+        assert!(matches!(app.overlay, Overlay::None));
+        assert_eq!(app.diff_offset, row);
+        assert_eq!(app.cursor.position.unwrap().row, row);
+        assert!(app.expanded.as_ref().unwrap().is_full());
+    }
+
+    #[test]
+    fn loading_head_source_uses_the_current_snapshot_and_ignores_stale_results() {
+        use super::super::tests::{app, press};
+
+        let (_fixture, mut app) = app();
+        press(&mut app, KeyCode::Char('A'));
+        let key = app.head_source_job.take().unwrap().0;
+        assert_eq!(key.head, "headcommit");
+        let (tx, rx) = mpsc::channel();
+        app.head_source_job = Some((key.clone(), rx));
+        tx.send(Ok("new value".into())).unwrap();
+        assert!(app.poll_head_source());
+        assert!(matches!(&app.overlay, Overlay::Source(source)
+            if source.from_diff && source.lines == ["new value"]));
+        press(&mut app, KeyCode::Esc);
+        let (tx, rx) = mpsc::channel();
+        app.head_source_job = Some((key, rx));
+        tx.send(Ok("stale".into())).unwrap();
+        app.comparison.head_commit = "different-head".into();
+        assert!(app.poll_head_source());
+        assert!(matches!(app.overlay, Overlay::None));
     }
 
     #[test]
