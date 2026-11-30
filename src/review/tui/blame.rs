@@ -150,11 +150,20 @@ struct Key {
     path: String,
 }
 
-#[derive(Default)]
 pub(super) struct History {
     pub(super) enabled: bool,
     entries: VecDeque<(Key, Option<Blame>)>,
     job: Option<(Key, Job<Blame>)>,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            entries: VecDeque::new(),
+            job: None,
+        }
+    }
 }
 
 fn load(repository: &Repository, key: &Key) -> Result<Blame> {
@@ -171,7 +180,7 @@ fn load(repository: &Repository, key: &Key) -> Result<Blame> {
 
 impl App {
     fn blame_target(&self) -> Option<(Key, u32)> {
-        if self.focus != Focus::Diff || self.folder.is_some() {
+        if self.focus != Focus::Diff {
             return None;
         }
         let (commit, path, line) = match &self.overlay {
@@ -251,33 +260,42 @@ impl App {
         self.history.job = Some((key, rx));
     }
 
-    pub(super) fn blame_status(&self) -> Option<String> {
+    fn blame_text(&self) -> Option<String> {
         if !self.history.enabled {
             return None;
         }
         let (key, line) = self.blame_target()?;
-        let Some((_, blame)) = self
+        let (_, blame) = self
             .history
             .entries
             .iter()
-            .find(|(cached, _)| cached == &key)
-        else {
-            return Some("行の履歴: 読み込み中…".into());
-        };
-        let Some(commit) = blame.as_ref().and_then(|blame| blame.line(line)) else {
-            return Some("行の履歴: 取得できません".into());
-        };
+            .find(|(cached, _)| cached == &key)?;
+        let commit = blame.as_ref()?.line(line)?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
         Some(format!(
-            "行の履歴: {}, {} • {} ({})",
+            "{}, {} • {} ({})",
             clean(&commit.author),
             relative_time(now, commit.time),
             clean(&commit.summary),
             &commit.sha[..7.min(commit.sha.len())]
         ))
+    }
+
+    pub(super) fn draw_inline_blame(&self, frame: &mut Frame) {
+        let position = match &self.overlay {
+            Overlay::Source(source) => source.cursor.position,
+            Overlay::None => self.cursor.position,
+            _ => None,
+        };
+        let (Some(position), Some(text)) = (position, self.blame_text()) else {
+            return;
+        };
+        if let Some(view) = self.code_viewport.borrow().as_ref() {
+            view.draw_line_note(frame, position.row, &text);
+        }
     }
 }
 
@@ -342,36 +360,78 @@ mod tests {
         app.focus = Focus::Diff;
         app.overlay = Overlay::Help(0);
         assert!(app.blame_target().is_none());
-        app.overlay = Overlay::None;
-        app.folder = Some("dir".into());
-        assert!(app.blame_target().is_none());
     }
 
     #[test]
-    fn toggle_and_status_never_reuse_another_snapshot_or_line() {
+    fn history_defaults_on_and_never_reuses_another_snapshot_or_line() {
         let (_fixture, mut app) = app();
-        press(&mut app, KeyCode::Char('g'));
-        press(&mut app, KeyCode::Char('b'));
         assert!(app.history.enabled);
+        app.prepare_code_cursor();
         let (key, _) = app.blame_target().unwrap();
         let sha = "a".repeat(40);
         let blame = parse_porcelain(&format!(
             "{sha} 1 12 1\nauthor Alice\nauthor-time 0\nsummary original\n\told\n"
         ));
         app.history.entries.push_back((key.clone(), Some(blame)));
-        assert!(app.blame_status().unwrap().contains("Alice"));
+        assert!(app.blame_text().unwrap().contains("Alice"));
         press(&mut app, KeyCode::Char('j'));
-        assert_eq!(app.blame_status().as_deref(), Some("行の履歴: 読み込み中…"));
-        app.comparison.merge_base = "different".into();
+        assert!(app.blame_text().is_none());
         press(&mut app, KeyCode::Char('k'));
-        assert!(!app.blame_status().unwrap().contains("Alice"));
-        app.activate_mouse_control(MouseAction::History);
+        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('b'));
         assert!(!app.history.enabled);
-        assert!(app.blame_status().is_none());
+        assert!(app.blame_text().is_none());
         app.activate_mouse_control(MouseAction::History);
+        assert!(app.blame_text().unwrap().contains("Alice"));
+        app.comparison.merge_base = "different".into();
+        assert!(app.blame_text().is_none());
         app.focus = Focus::Files;
         press(&mut app, KeyCode::Char('b'));
         assert!(matches!(app.overlay, Overlay::Branches(_)));
+    }
+
+    #[test]
+    fn blame_is_dim_and_follows_the_code_cursor_without_replacing_code() {
+        use ratatui::backend::TestBackend;
+
+        let (_fixture, mut app) = app();
+        app.prepare_code_cursor();
+        let (key, _) = app.blame_target().unwrap();
+        let sha = "a".repeat(40);
+        app.history.entries.push_back((key, Some(parse_porcelain(&format!(
+            "{sha} 1 12 1\nauthor Alice\nauthor-time 0\nsummary original\n\told\n"
+        )))));
+        press(&mut app, KeyCode::Char('j'));
+        let (key, _) = app.blame_target().unwrap();
+        let sha = "b".repeat(40);
+        app.history.entries.push_back((key, Some(parse_porcelain(&format!(
+            "{sha} 1 12 1\nauthor Bob\nauthor-time 0\nsummary updated\n\tnew\n"
+        )))));
+        press(&mut app, KeyCode::Char('k'));
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        let mut draw = |app: &mut App, expected: &str, absent: &str, code: &str| {
+            let screen = terminal.draw(|frame| app.draw(frame)).unwrap().buffer;
+            let rows: Vec<String> = (0..screen.area.height)
+                .map(|row| (0..screen.area.width).map(|x| screen[(x, row)].symbol()).collect())
+                .collect();
+            let row = rows
+                .iter()
+                .position(|line| line.contains(expected) && line.contains(code))
+                .unwrap() as u16;
+            let x = (0..screen.area.width).find(|&x| {
+                screen[(x, row)].symbol() == &expected[..1]
+                    && screen[(x, row)].modifier.contains(Modifier::DIM)
+            });
+            assert!(x.is_some());
+            assert!(rows.iter().all(|line| !line.contains(absent)));
+            row
+        };
+        let old_row = draw(&mut app, "Alice", "Bob", "old needle");
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(draw(&mut app, "Bob", "Alice", "new value"), old_row + 1);
+        app.comparison.files[0].lines[1].text = "let value = ".repeat(12);
+        let screen = terminal.draw(|frame| app.draw(frame)).unwrap().buffer;
+        assert!(!screen.content.iter().any(|cell| cell.modifier.contains(Modifier::DIM)));
     }
 
     #[test]
@@ -400,10 +460,7 @@ mod tests {
         press(&mut app, KeyCode::Char('k'));
         app.start_blame();
         assert!(app.history.job.is_none());
-        assert_eq!(
-            app.blame_status().as_deref(),
-            Some("行の履歴: 取得できません")
-        );
+        assert!(app.blame_text().is_none());
     }
 
     #[test]

@@ -987,7 +987,6 @@ impl App {
 
     fn draw(&mut self, frame: &mut Frame) {
         self.prepare_code_cursor();
-        self.start_blame();
         self.code_viewport.borrow_mut().take();
         self.mouse_targets.borrow_mut().clear();
         let area = frame.area();
@@ -1040,7 +1039,7 @@ impl App {
                         if self.history.enabled {
                             "行の履歴:ON"
                         } else {
-                            "行の履歴"
+                            "行の履歴:OFF"
                         },
                         MouseAction::History,
                     ),
@@ -1083,9 +1082,7 @@ impl App {
             let (text, color) = self.error.as_ref().map_or_else(
                 || {
                     (
-                        if let Some(history) = self.blame_status() {
-                            history
-                        } else if self.browser_loading_source() {
+                        if self.browser_loading_source() {
                             "ソースを読み込み中…".into()
                         } else if matches!(self.overlay, Overlay::SymbolPicker(_)) {
                             "↑↓ 行 / ←→ 名前 / Enter 定義 / R 使用箇所 / Esc 戻る".into()
@@ -1169,6 +1166,8 @@ impl App {
         }
         self.prepare_code_cursor();
         self.align_code_cursor();
+        self.start_blame();
+        self.draw_inline_blame(frame);
         self.draw_code_cursor(frame);
     }
 

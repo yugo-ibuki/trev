@@ -72,6 +72,36 @@ impl CodeViewport {
         }
     }
 
+    pub(super) fn draw_line_note(&self, frame: &mut Frame, row: usize, text: &str) {
+        let Some(index) = row
+            .checked_sub(self.offset)
+            .filter(|&i| i < usize::from(self.area.height))
+        else {
+            return;
+        };
+        let Some(line) = self.lines.get(index) else {
+            return;
+        };
+        // Measure the untruncated line first so the note never covers clipped code.
+        // The gap also leaves room for a wide glyph at the horizontal scroll boundary.
+        let start = line
+            .width()
+            .saturating_sub(usize::from(self.horizontal))
+            .saturating_add(4);
+        let available = usize::from(self.area.width).saturating_sub(start);
+        if available < 8 {
+            return;
+        }
+        let area = Rect::new(
+            self.area.x + start as u16,
+            self.area.y + index as u16,
+            available as u16,
+            1,
+        );
+        let style = Style::default().fg(Color::Gray).add_modifier(Modifier::DIM);
+        frame.render_widget(Paragraph::new(text).style(style), area);
+    }
+
     pub(super) fn draw_cursor(
         &self,
         frame: &mut Frame,
