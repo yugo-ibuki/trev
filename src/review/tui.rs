@@ -621,24 +621,31 @@ impl App {
             })
             .map(|(index, _)| index)
             .collect();
+        let height = self.page_height.max(1);
+        let visible = self.diff_offset..self.diff_offset.saturating_add(height);
+        let start = self.cursor.position
+            .map(|p| p.row)
+            .filter(|row| visible.contains(row))
+            .unwrap_or(self.diff_offset);
         let found = if backwards {
             matches
                 .iter()
                 .rev()
-                .find(|&&line| line < self.diff_offset)
+                .find(|&&line| line < start)
                 .or_else(|| matches.last())
         } else {
             matches
                 .iter()
-                .find(|&&line| {
-                    line > self.diff_offset || (include_current && line == self.diff_offset)
-                })
+                .find(|&&line| line > start || (include_current && line == start))
                 .or_else(|| matches.first())
         };
         if let Some(&offset) = found {
-            self.diff_offset = offset;
+            let text = clean(&lines[offset].text);
+            if !visible.contains(&offset) {
+                let last_page = lines.len().saturating_sub(height);
+                self.diff_offset = offset.saturating_sub(height / 2).min(last_page);
+            }
             self.horizontal = 0;
-            let text = clean(&self.display_file(index).lines[offset].text);
             self.cursor = Default::default();
             self.cursor.position = Some(cursor::Position {
                 row: offset,
@@ -2337,11 +2344,13 @@ mod tests {
         assert_eq!(app.diff_offset, 0);
         app.query = "needle".into();
         press(&mut app, KeyCode::Char('n'));
-        assert_eq!(app.diff_offset, 2);
-        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.cursor.position.unwrap().row, 2);
         assert_eq!(app.diff_offset, 0);
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.cursor.position.unwrap().row, 0);
         press(&mut app, KeyCode::Char('N'));
-        assert_eq!(app.diff_offset, 2);
+        assert_eq!(app.cursor.position.unwrap().row, 2);
+        assert_eq!(app.diff_offset, 0);
         app.horizontal = 8;
         app.overlay = Overlay::Source(Source {
             commit: "headcommit".into(),
@@ -2363,9 +2372,29 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         assert!(matches!(app.overlay, Overlay::None));
         assert_eq!(app.current(), Some(1));
-        assert_eq!(app.diff_offset, 2);
+        assert_eq!(app.diff_offset, 0);
         assert_eq!(app.horizontal, 8);
         assert!(app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+    }
+
+    #[test]
+    fn slash_search_centers_an_offscreen_match() {
+        let (_fixture, mut app) = app();
+        let index = app.current().unwrap();
+        let lines = &mut app.comparison.files[index].lines;
+        let mut line = lines[0].clone();
+        line.kind = LineKind::Context;
+        line.text = "other".into();
+        *lines = vec![line; 40];
+        lines[20].text = "a needle".into();
+        app.page_height = 10;
+        press(&mut app, KeyCode::Char('/'));
+        for ch in "needle".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.diff_offset, 15);
+        assert_eq!(app.cursor.position, Some(cursor::Position { row: 20, byte: 2 }));
     }
 
     #[test]
