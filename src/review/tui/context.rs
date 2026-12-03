@@ -31,6 +31,13 @@ pub(super) struct Expanded {
     pub(super) fold_summaries: HashMap<usize, fold::FoldKey>,
 }
 
+/// 表示の行を作り直す前後で、カーソルの位置を保つための目印
+struct CursorAnchor {
+    line: fold::FoldKey,
+    byte: usize,
+    screen_row: usize,
+}
+
 pub(super) struct OpenedContext {
     revealed: HashMap<(u32, u32), (usize, usize)>,
     full: bool,
@@ -392,12 +399,71 @@ impl App {
         } else {
             counts.0 += amount
         }
-        expanded.rebuild();
-        self.cursor = Default::default();
+        let anchor = self.cursor_anchor();
+        self.expanded.as_mut().unwrap().rebuild();
         // Keep the clicked gap's near edge at its screen position.
         if row < self.diff_offset {
             self.diff_offset += amount;
         }
+        // 画面はそのままにして、カーソルは同じ行に残す（広げた行の分だけ下にずれることがある）
+        if !self.restore_cursor_anchor(anchor, false) {
+            self.cursor = Default::default();
+        }
+        true
+    }
+
+    /// 表示の行を作り直す前に、カーソルの行（旧行番号と新行番号）と、画面上の高さを覚える。
+    fn cursor_anchor(&self) -> Option<CursorAnchor> {
+        let index = self.current()?;
+        let position = self.cursor.position?;
+        let line = self.display_file(index).lines.get(position.row)?;
+        if line.kind == LineKind::Header {
+            return None;
+        }
+        Some(CursorAnchor {
+            line: fold::fold_key(line),
+            byte: position.byte,
+            screen_row: position.row.checked_sub(self.diff_offset)?,
+        })
+    }
+
+    /// 作り直したあとも、同じ行にカーソルを置く。keep_screen_row が true なら画面上の同じ高さに見えるようにする。
+    /// false なら画面（スクロール位置）は動かさず、カーソルが画面の外に出るときは画面の端の行に留める。
+    /// その行が見つからなければ false を返す。
+    fn restore_cursor_anchor(&mut self, anchor: Option<CursorAnchor>, keep_screen_row: bool) -> bool {
+        let Some(anchor) = anchor else {
+            return false;
+        };
+        let Some(index) = self.current() else {
+            return false;
+        };
+        let lines = &self.display_file(index).lines;
+        let Some(row) = lines
+            .iter()
+            .position(|line| line.kind != LineKind::Header && fold::fold_key(line) == anchor.line)
+        else {
+            return false;
+        };
+        let mut row = row;
+        let mut byte = anchor.byte;
+        if keep_screen_row {
+            self.diff_offset = row.saturating_sub(anchor.screen_row);
+        } else {
+            let last_visible = (self.diff_offset + self.page_height).saturating_sub(1);
+            let clamped = row.clamp(self.diff_offset, last_visible);
+            if clamped != row {
+                row = clamped;
+                byte = 0;
+                // 見出しの行にはカーソルを置けないので、その上の行にする
+                while row > self.diff_offset
+                    && lines.get(row).is_some_and(|line| line.kind == LineKind::Header)
+                {
+                    row -= 1;
+                }
+            }
+        }
+        self.cursor = Default::default();
+        self.cursor.position = Some(super::cursor::Position { row, byte });
         true
     }
     pub(super) fn expand_visible_gap(&mut self, all: bool) {
@@ -516,6 +582,7 @@ impl App {
         {
             return;
         }
+        let cursor_anchor = self.cursor_anchor();
         let anchor = self
             .display_file(index)
             .lines
@@ -525,6 +592,10 @@ impl App {
         e.full = !e.full;
         e.rebuild();
         self.focus = Focus::Diff;
+        if self.restore_cursor_anchor(cursor_anchor, true) {
+            return;
+        }
+        let e = self.expanded.as_ref().unwrap();
         self.cursor = Default::default();
         self.diff_offset = anchor
             .and_then(|(old, new)| {
@@ -839,6 +910,42 @@ mod tests {
         app.search(false, true);
         assert_eq!(app.diff_offset, 0);
     }
+    #[test]
+    fn expanding_a_gap_keeps_the_screen_and_the_cursor_line() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let (_fixture, mut app) = expanded();
+        app.focus = Focus::Diff;
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        // 見出しでない 2 行目にカーソルを置く
+        let lines = &app.display_file(0).lines;
+        let mut target = None;
+        for (row, line) in lines.iter().enumerate() {
+            if line.kind != LineKind::Header && target.is_none() && row > 1 {
+                target = Some(row);
+            }
+        }
+        let row = target.unwrap();
+        let line = (lines[row].old_line, lines[row].new_line);
+        app.cursor.position = Some(super::super::cursor::Position { row, byte: 0 });
+        let offset = app.diff_offset;
+
+        // 上の区間を広げても、画面は動かず、カーソルは同じ行に残る
+        assert!(app.expand_gap(0, false, true));
+        assert_eq!(app.diff_offset, offset);
+        let cursor_row = app.cursor.position.unwrap().row;
+        let cursor_line = &app.display_file(0).lines[cursor_row];
+        assert_eq!((cursor_line.old_line, cursor_line.new_line), line);
+
+        // ファイル全体の表示に切り替えても、同じ行が画面上の同じ高さに残る
+        let screen_row = cursor_row - app.diff_offset;
+        app.toggle_full_file();
+        let cursor_row = app.cursor.position.unwrap().row;
+        let cursor_line = &app.display_file(0).lines[cursor_row];
+        assert_eq!((cursor_line.old_line, cursor_line.new_line), line);
+        assert_eq!(cursor_row - app.diff_offset, screen_row);
+    }
+
     #[test]
     fn keyboard_and_rendered_arrow_click_reveal_same_top_rows() {
         use ratatui::{backend::TestBackend, Terminal};
