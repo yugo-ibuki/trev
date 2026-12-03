@@ -9,6 +9,7 @@ pub(super) enum MouseAction {
     PathFilter,
     BrowserRow(usize),
     Compare,
+    Worktree,
     History,
     SelectRow(usize),
     SelectTab(usize),
@@ -140,6 +141,7 @@ impl App {
                 self.open_browser_row(index, Focus::Files);
             }
             MouseAction::History => self.history.enabled = !self.history.enabled,
+            MouseAction::Worktree => self.toggle_worktree(),
             MouseAction::Compare => {
                 self.main_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
             }

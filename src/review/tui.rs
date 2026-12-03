@@ -254,6 +254,8 @@ struct App {
     mouse_panes: [Rect; 2],
     file_pane_percent: u16,
     exit_requested: bool,
+    // 未コミットのみを表示する前の base / head。戻るときに使う。
+    worktree_return: Option<(String, String)>,
 }
 
 pub(super) fn run(
@@ -303,6 +305,7 @@ pub(super) fn run(
         mouse_panes: Default::default(),
         file_pane_percent: DEFAULT_FILE_PANE_PERCENT,
         exit_requested: false,
+        worktree_return: None,
     };
     app.select_first_tree_file();
     let mut screen = Screen::enter()?;
@@ -513,6 +516,44 @@ impl App {
         self.diff_offset = 0;
         self.horizontal = 0;
         self.cursor = Default::default();
+    }
+
+    fn apply_comparison(&mut self, comparison: Comparison) {
+        self.comparison = comparison;
+        self.colors.clear();
+        self.select_first_tree_file();
+        self.reset_position();
+        self.refresh_file_browser();
+    }
+
+    /// HEAD と作業ツリーの差分（未コミットのみ）と、元の比較を切り替える。
+    fn toggle_worktree(&mut self) {
+        let result = match &self.worktree_return {
+            Some((base, head)) => self.repository.compare(base, head),
+            None => self.repository.compare_worktree("HEAD"),
+        };
+        match result {
+            Ok(comparison) => {
+                self.worktree_return = if self.worktree_return.is_some() {
+                    None
+                } else {
+                    let base = self.comparison.base.clone();
+                    let head = self.comparison.head.clone();
+                    Some((base, head))
+                };
+                self.overlay = Overlay::None;
+                self.apply_comparison(comparison);
+            }
+            Err(error) => self.error = Some(format!("比較を切り替えられません: {error:#}")),
+        }
+    }
+
+    fn head_label(&self) -> String {
+        if self.comparison.worktree {
+            "作業ツリー（未コミット）".into()
+        } else {
+            short_ref(&self.comparison.head)
+        }
     }
 
     fn move_file(&mut self, delta: isize) {
@@ -727,18 +768,21 @@ impl App {
                         if let Some(choice) =
                             matching_refs(&self.refs, &picker.query).get(picker.selected)
                         {
-                            let (base, head) = if picker.target == 0 {
-                                (choice.revision.as_str(), self.comparison.head.as_str())
+                            let result = if picker.target == 0 && self.comparison.worktree {
+                                self.repository.compare_worktree(&choice.revision)
+                            } else if picker.target == 0 {
+                                let head = self.comparison.head.as_str();
+                                self.repository.compare(&choice.revision, head)
                             } else {
-                                (self.comparison.base.as_str(), choice.revision.as_str())
+                                let base = self.comparison.base.as_str();
+                                self.repository.compare(base, &choice.revision)
                             };
-                            match self.repository.compare(base, head) {
+                            match result {
                                 Ok(comparison) => {
-                                    self.comparison = comparison;
-                                    self.colors.clear();
-                                    self.select_first_tree_file();
-                                    self.reset_position();
-                                    self.refresh_file_browser();
+                                    if !comparison.worktree {
+                                        self.worktree_return = None;
+                                    }
+                                    self.apply_comparison(comparison);
                                     return false;
                                 }
                                 Err(error) => {
@@ -896,6 +940,7 @@ impl App {
                     selected: 0,
                 });
             }
+            KeyCode::Char('w') => self.toggle_worktree(),
             KeyCode::Char('r') => {
                 self.start_index();
                 self.overlay = Overlay::References {
@@ -1024,7 +1069,7 @@ impl App {
         let title = format!(
             "base: {} → head: {}\n確認 {}/{}{}",
             short_ref(&self.comparison.base),
-            short_ref(&self.comparison.head),
+            self.head_label(),
             viewed_count,
             self.comparison.files.len(),
             if self.only_unviewed && !self.file_browser.active {
@@ -1068,6 +1113,14 @@ impl App {
                 }
                 buttons.extend([
                     ("比較", MouseAction::Compare),
+                    (
+                        if self.comparison.worktree {
+                            "未コミット:ON"
+                        } else {
+                            "未コミット:OFF"
+                        },
+                        MouseAction::Worktree,
+                    ),
                     ("参照", MouseAction::Key(KeyCode::Char('r'))),
                     ("差分検索", MouseAction::Key(KeyCode::Char('/'))),
                     (
@@ -1467,11 +1520,11 @@ impl App {
         let [current, field] =
             Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(regions[1]);
         let revision = if picker.target == 0 {
-            &self.comparison.base
+            short_ref(&self.comparison.base)
         } else {
-            &self.comparison.head
+            self.head_label()
         };
-        frame.render_widget(Paragraph::new(format!("現在: {}", short_ref(revision))), current);
+        frame.render_widget(Paragraph::new(format!("現在: {revision}")), current);
         draw_search_input(
             frame, field, "検索: ", &picker.query, Some(picker.caret), "", Style::default(),
         );
@@ -1934,6 +1987,7 @@ mod tests {
                 merge_base: "basecommit".into(),
                 head_commit: "headcommit".into(),
                 files,
+                worktree: false,
             },
             viewed,
             file_browser: Default::default(),
@@ -1974,6 +2028,7 @@ mod tests {
             mouse_panes: Default::default(),
             file_pane_percent: DEFAULT_FILE_PANE_PERCENT,
             exit_requested: false,
+            worktree_return: None,
         };
         (Fixture(path), app)
     }
