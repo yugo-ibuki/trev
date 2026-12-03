@@ -1575,8 +1575,12 @@ impl App {
             let file = self.display_file(index);
             if offset == 0 && (area.height > 1 || !active) {
                 let header = Rect::new(area.x, y, area.width, 1);
-                let title = format!("── {}", clean(file.path()));
-                frame.render_widget(Paragraph::new(title).style(Style::default().fg(Color::Cyan)), header);
+                let title = format!(" ━━ {}", clean(file.path()));
+                let band = Style::default()
+                    .fg(Color::White)
+                    .bg(Color::Rgb(49, 73, 97))
+                    .add_modifier(Modifier::BOLD);
+                frame.render_widget(Paragraph::new(title).style(band), header);
                 if !active && matches!(self.overlay, Overlay::None) {
                     self.register_click(header, MouseAction::PageRow(index, 0));
                 }
@@ -2497,8 +2501,14 @@ mod tests {
         let buffer = terminal.backend().buffer();
         let screen: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
         for file in &app.comparison.files {
-            assert!(screen.contains(&format!("── {}", file.path())));
+            assert!(screen.contains(&format!("━━ {}", file.path())));
         }
+        // 短いパスでも、見出しの帯は右ペインの端まで続く。
+        let right = app.mouse_panes[1].right() - 2;
+        let bands = (0..buffer.area.height)
+            .filter(|&y| buffer[(right, y)].bg == Color::Rgb(49, 73, 97))
+            .count();
+        assert_eq!(bands, app.comparison.files.len());
         press(&mut app, KeyCode::Char('/'));
         for ch in "needle".chars() {
             press(&mut app, KeyCode::Char(ch));
