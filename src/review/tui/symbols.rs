@@ -94,6 +94,12 @@ impl Symbols {
         self.selected = index.min(self.count().saturating_sub(1));
     }
 
+    /// 開いている結果の番号（1 始まり）と結果の件数。結果がなければ None。
+    pub(super) fn position(&self) -> Option<(usize, usize)> {
+        let count = self.results.as_ref()?.hits.len();
+        (count > 0).then_some((self.selected.min(count - 1) + 1, count))
+    }
+
     fn new(commit: String, path: String, mode: SymbolMode, origin: Option<Box<Source>>) -> Self {
         Self {
             commit,
@@ -388,6 +394,52 @@ impl App {
             regions[3],
             &[("戻る", MouseAction::Key(KeyCode::Char('q')))],
         );
+    }
+
+    /// 名前検索の結果から開いたソースで、次 / 前の結果へ移る。最後の次は最初に戻る。
+    /// 同じファイルの中ならその行へ移り、別のファイルならそのファイルを開く。
+    pub(super) fn step_symbol_result(&mut self, mut source: Source, backwards: bool) {
+        let Some(search) = source.symbols.as_mut() else {
+            self.overlay = Overlay::Source(source);
+            return;
+        };
+        let Some((current, count)) = search.position() else {
+            self.overlay = Overlay::Source(source);
+            return;
+        };
+        let current = current - 1;
+        let selected = if backwards {
+            (current + count - 1) % count
+        } else {
+            (current + 1) % count
+        };
+        let hit = &search.results.as_ref().unwrap().hits[selected];
+        let path = hit.path.clone();
+        let line = hit.line;
+        let commit = search.commit.clone();
+        if path == source.path {
+            search.selected = selected;
+            let row = (line.saturating_sub(1) as usize).min(source.lines.len().saturating_sub(1));
+            source.matched = row;
+            source.offset = row.saturating_sub(SOURCE_CONTEXT_ABOVE);
+            source.cursor = cursor::CodeCursor::at_row(row);
+            self.overlay = Overlay::Source(source);
+            return;
+        }
+        match self.repository.file_text(&commit, &path) {
+            Ok(text) => {
+                let mut next = Source::new(commit, path, line, text);
+                next.symbols = source.symbols.take();
+                if let Some(search) = next.symbols.as_mut() {
+                    search.selected = selected;
+                }
+                self.overlay = Overlay::Source(next);
+            }
+            Err(error) => {
+                self.error = Some(format!("ソースを開けません: {error:#}"));
+                self.overlay = Overlay::Source(source);
+            }
+        }
     }
 
     pub(super) fn open_diff_symbols(&mut self, mode: SymbolMode) {
@@ -1128,6 +1180,64 @@ mod tests {
         assert_eq!(source.path, "unmodified.py");
         assert_eq!(source.offset, 0);
         assert_eq!(source.horizontal, 8);
+    }
+
+    #[test]
+    fn n_and_shift_n_step_through_results_from_the_opened_source() {
+        let (_fixture, mut app) = super::super::tests::app();
+        app.focus = Focus::Diff;
+        let mut search = Symbols::new("commit".into(), "a.rs".into(), SymbolMode::Usages, None);
+        search.query = "value".into();
+        let mut hits = Vec::new();
+        for line in [3, 20] {
+            hits.push(ContentHit {
+                path: "a.rs".into(),
+                line,
+                text: "value".into(),
+            });
+        }
+        hits.push(ContentHit {
+            path: "missing.rs".into(),
+            line: 1,
+            text: "value".into(),
+        });
+        search.results = Some(ContentResults {
+            hits,
+            truncated: false,
+        });
+        let mut text = String::new();
+        for number in 1..=30 {
+            text.push_str(&format!("line {number}\n"));
+        }
+        let mut source = Source::new("commit".into(), "a.rs".into(), 3, text);
+        source.symbols = Some(Box::new(search));
+        app.overlay = Overlay::Source(source);
+        let opened = |app: &App| match &app.overlay {
+            Overlay::Source(source) => (
+                source.path.clone(),
+                source.matched,
+                source.offset,
+                source.cursor.position.map(|p| p.row),
+            ),
+            _ => panic!(),
+        };
+        assert_eq!(opened(&app), ("a.rs".into(), 2, 0, Some(2)));
+
+        // 同じファイルの次の結果へ。目的の行の上に数行を残す
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(opened(&app), ("a.rs".into(), 19, 14, Some(19)));
+        // 開けないファイルでは移らず、エラーを出す
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(opened(&app), ("a.rs".into(), 19, 14, Some(19)));
+        assert!(app.error.is_some());
+        let position = |app: &App| match &app.overlay {
+            Overlay::Source(source) => source.symbols.as_ref().unwrap().position(),
+            _ => panic!(),
+        };
+        assert_eq!(position(&app), Some((2, 3)));
+        press(&mut app, KeyCode::Char('N'));
+        assert_eq!(opened(&app), ("a.rs".into(), 2, 0, Some(2)));
+        assert_eq!(position(&app), Some((1, 3)));
     }
 
     #[test]

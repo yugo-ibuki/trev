@@ -934,6 +934,10 @@ impl App {
                         self.open_source_symbols(source, SymbolMode::Usages);
                         return false;
                     }
+                    KeyCode::Char('n' | 'N') if source.symbols.is_some() => {
+                        self.step_symbol_result(source, key.code == KeyCode::Char('N'));
+                        return false;
+                    }
                     KeyCode::Char('A') if source.from_diff => {
                         self.focus = Focus::Diff;
                         return false;
@@ -1820,7 +1824,16 @@ impl App {
         let query = source
             .symbols
             .as_ref()
-            .map(|search| format!(" 検索語: {}", clean(search.query())))
+            .map(|search| {
+                // 結果が複数あるときは、何件目かと n / N で移れることを示す
+                let position = match search.position() {
+                    Some((current, count)) if count > 1 => {
+                        format!(" ({current}/{count}件 n/N:次/前)")
+                    }
+                    _ => String::new(),
+                };
+                format!(" 検索語: {}{position}", clean(search.query()))
+            })
             .unwrap_or_default();
         let block = code_panel(
             source.code_view(),
