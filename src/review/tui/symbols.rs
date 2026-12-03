@@ -16,6 +16,9 @@ pub(super) struct Symbols {
     source_job: Option<(String, u32, Job<String>)>,
     origin: Option<Box<Source>>,
     error: Option<String>,
+    /// Cmd+B で探したときの、押した場所（パスと行番号）。
+    /// JetBrains と同じく、定義そのものの上なら使用箇所に切り替え、結果が 1 件ならそのまま開く
+    jump_from: Option<(String, u32)>,
 }
 
 // Desktop review_jump::ident_at はマウスの文字位置用。端末では行の候補を順に選ぶため、
@@ -115,10 +118,16 @@ impl Symbols {
             job: None,
             source_job: None,
             error: None,
+            jump_from: None,
         }
     }
 
+    pub(super) fn set_jump_from(&mut self, path: String, line: u32) {
+        self.jump_from = Some((path, line));
+    }
+
     fn invalidate(&mut self) {
+        self.jump_from = None;
         self.selected = 0;
         self.submitted = None;
         self.results = None;
@@ -504,7 +513,10 @@ impl App {
                 && search.mode == mode
             {
                 match result {
-                    Ok(results) => search.results = Some(results),
+                    Ok(results) => {
+                        search.results = Some(results);
+                        self.follow_jump(&mut search);
+                    }
                     Err(error) => {
                         search.submitted = None;
                         search.error = Some(format!("検索できません: {error}"));
@@ -574,25 +586,8 @@ impl App {
                     self.submit_symbols(&mut search);
                 } else if search.editing {
                     search.editing = false;
-                } else if let Some(hit) = search
-                    .results
-                    .as_ref()
-                    .and_then(|results| results.hits.get(search.selected))
-                {
-                    let path = hit.path.clone();
-                    let worker_path = path.clone();
-                    let line = hit.line;
-                    let commit = search.commit.clone();
-                    let repository = self.repository_copy();
-                    let (tx, rx) = mpsc::channel();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(
-                            repository
-                                .file_text(&commit, &worker_path)
-                                .map_err(|error| format!("{error:#}")),
-                        );
-                    });
-                    search.source_job = Some((path, line, rx));
+                } else {
+                    self.load_selected_result(&mut search);
                 }
             }
             _ if search.editing => {
@@ -603,6 +598,61 @@ impl App {
             _ => {}
         }
         self.overlay = Overlay::Symbols(search);
+    }
+
+    /// 選んでいる結果のファイルを読み込み始める。読み終わると poll_symbols がソースを開く。
+    fn load_selected_result(&self, search: &mut Symbols) {
+        let Some(hit) = search
+            .results
+            .as_ref()
+            .and_then(|results| results.hits.get(search.selected))
+        else {
+            return;
+        };
+        let path = hit.path.clone();
+        let worker_path = path.clone();
+        let line = hit.line;
+        let commit = search.commit.clone();
+        let repository = self.repository_copy();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(
+                repository
+                    .file_text(&commit, &worker_path)
+                    .map_err(|error| format!("{error:#}")),
+            );
+        });
+        search.source_job = Some((path, line, rx));
+    }
+
+    /// Cmd+B の結果が届いたときの処理。定義そのものの上で押していたら使用箇所を探し直し、
+    /// 結果が 1 件ならそのまま開く。
+    fn follow_jump(&self, search: &mut Symbols) {
+        let Some((path, line)) = search.jump_from.clone() else {
+            return;
+        };
+        let Some(results) = search.results.as_ref() else {
+            return;
+        };
+        let mut only_origin = !results.hits.is_empty();
+        for hit in &results.hits {
+            if hit.path != path || hit.line != line {
+                only_origin = false;
+            }
+        }
+        if search.mode == SymbolMode::Definitions && only_origin {
+            search.mode = SymbolMode::Usages;
+            search.results = None;
+            search.selected = 0;
+            self.submit_symbols(search);
+            return;
+        }
+        let single = results.hits.len() == 1;
+        search.jump_from = None;
+        if single {
+            search.selected = 0;
+            self.load_selected_result(search);
+        }
     }
 
     pub(super) fn draw_symbols(&self, frame: &mut Frame, search: &Symbols) {
@@ -1522,6 +1572,98 @@ mod tests {
         assert!(rendered(&mut app).contains("[ファイル全体]found.rs検索語:needle[操作中]"));
         press(&mut app, KeyCode::Esc);
         assert!(matches!(&app.overlay, Overlay::Symbols(search) if search.query == "needle"));
+    }
+
+    #[test]
+    fn command_b_jumps_like_jetbrains_and_switches_to_usages_on_the_definition() {
+        use ratatui::backend::TestBackend;
+        let (_fixture, mut app) = super::super::tests::app();
+        app.focus = Focus::Diff;
+        app.overlay = Overlay::Source(Source::new(
+            "headcommit".into(),
+            "test.rs".into(),
+            1,
+            "fn value() {}".into(),
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Char('l'));
+        }
+        app.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::SUPER));
+        let hit = |path: &str, line| ContentHit {
+            path: path.into(),
+            line,
+            text: "value".into(),
+        };
+        // 検索の結果を差し替えて届ける
+        let deliver = |app: &mut App, hits: Vec<ContentHit>| {
+            let Overlay::Symbols(search) = &mut app.overlay else {
+                panic!()
+            };
+            let (tx, rx) = mpsc::channel();
+            search.job = Some((search.mode, search.query.clone(), rx));
+            tx.send(Ok(ContentResults {
+                hits,
+                truncated: false,
+            }))
+            .unwrap();
+            assert!(app.poll_symbols());
+        };
+        assert!(matches!(&app.overlay, Overlay::Symbols(s)
+            if s.query == "value" && s.mode == SymbolMode::Definitions
+                && s.jump_from == Some(("test.rs".into(), 1))));
+
+        // 定義そのものの上で押したので、使用箇所を探し直す
+        deliver(&mut app, vec![hit("test.rs", 1)]);
+        assert!(matches!(&app.overlay, Overlay::Symbols(s)
+            if s.mode == SymbolMode::Usages && s.results.is_none() && s.job.is_some()));
+
+        // 使用箇所が 1 件なら、そのまま開く
+        deliver(&mut app, vec![hit("other.rs", 5)]);
+        assert!(matches!(&app.overlay, Overlay::Symbols(s)
+            if s.source_job.as_ref().is_some_and(|(path, line, _)| path == "other.rs" && *line == 5)));
+    }
+
+    #[test]
+    fn command_b_lists_results_when_there_are_several() {
+        use ratatui::backend::TestBackend;
+        let (_fixture, mut app) = super::super::tests::app();
+        app.focus = Focus::Diff;
+        app.overlay = Overlay::Source(Source::new(
+            "headcommit".into(),
+            "test.rs".into(),
+            1,
+            "call(value);".into(),
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        for _ in 0..5 {
+            press(&mut app, KeyCode::Char('l'));
+        }
+        app.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::SUPER));
+        let Overlay::Symbols(search) = &mut app.overlay else {
+            panic!()
+        };
+        assert_eq!(search.query, "value");
+        let (tx, rx) = mpsc::channel();
+        search.job = Some((search.mode, search.query.clone(), rx));
+        let mut hits = Vec::new();
+        for path in ["a.rs", "b.rs"] {
+            hits.push(ContentHit {
+                path: path.into(),
+                line: 3,
+                text: "fn value".into(),
+            });
+        }
+        tx.send(Ok(ContentResults {
+            hits,
+            truncated: false,
+        }))
+        .unwrap();
+        assert!(app.poll_symbols());
+        assert!(matches!(&app.overlay, Overlay::Symbols(s)
+            if s.mode == SymbolMode::Definitions && s.count() == 2 && s.source_job.is_none()));
     }
 
     #[test]

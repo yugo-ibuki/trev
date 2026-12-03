@@ -474,6 +474,18 @@ impl App {
         self.put_cursor(cursor);
     }
 
+    /// Cmd+B: カーソル上の名前の定義へ移る。定義そのものの上なら使用箇所を出す。
+    pub(super) fn jump_from_cursor(&mut self) {
+        let position = match &self.overlay {
+            Overlay::None if self.focus == Focus::Diff => self.cursor.position,
+            Overlay::Source(source) => source.cursor.position,
+            _ => None,
+        };
+        if let Some(p) = position {
+            self.search_symbol_at(p.row, p.byte, SymbolMode::Definitions, true);
+        }
+    }
+
     pub(super) fn code_cursor_key(&mut self, key: KeyEvent) -> bool {
         if self.focus != Focus::Diff || !matches!(self.overlay, Overlay::None | Overlay::Source(_))
         {

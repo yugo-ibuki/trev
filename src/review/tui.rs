@@ -704,6 +704,11 @@ impl App {
             self.command_copy_selection(copy);
             return false;
         }
+        // JetBrains と同じく Cmd+B で定義へ移る（定義の上なら使用箇所を出す）
+        if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::SUPER {
+            self.jump_from_cursor();
+            return false;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('p') {
             self.open_all_files();
             return false;
