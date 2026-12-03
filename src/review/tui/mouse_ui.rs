@@ -10,6 +10,8 @@ pub(super) enum MouseAction {
     BrowserRow(usize),
     Compare,
     Worktree,
+    /// ミニマップの行。値はその行が表す差分の先頭行
+    Minimap(usize),
     History,
     SelectRow(usize),
     SelectTab(usize),
@@ -142,6 +144,7 @@ impl App {
             }
             MouseAction::History => self.history.enabled = !self.history.enabled,
             MouseAction::Worktree => self.toggle_worktree(),
+            MouseAction::Minimap(line) => self.jump_from_minimap(line),
             MouseAction::Compare => {
                 self.main_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
             }

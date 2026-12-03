@@ -114,6 +114,7 @@ mod context;
 mod cursor;
 mod help;
 mod intraline;
+mod minimap;
 mod mouse;
 mod mouse_ui;
 use mouse_ui::MouseAction;
@@ -1443,9 +1444,10 @@ impl App {
             Constraint::Min(1),
         ])
         .split(inner);
+        let (code_area, minimap_area) = minimap::split(columns[1]);
         if matches!(self.overlay, Overlay::None) {
             self.record_code_viewport(
-                columns[1],
+                code_area,
                 self.diff_offset,
                 self.horizontal,
                 &lines,
@@ -1467,19 +1469,19 @@ impl App {
                 LineKind::Header | LineKind::Context => continue,
             };
             let row = Rect::new(
-                columns[1].x,
-                columns[1].y + visible_row as u16,
-                columns[1].width,
+                code_area.x,
+                code_area.y + visible_row as u16,
+                code_area.width,
                 1,
             )
-            .intersection(columns[1]);
+            .intersection(code_area);
             frame
                 .buffer_mut()
                 .set_style(row, Style::default().bg(background));
         }
         frame.render_widget(
             Paragraph::new(lines).scroll((0, self.horizontal)),
-            columns[1],
+            code_area,
         );
         if matches!(self.overlay, Overlay::None) {
             for (visible_row, line) in file
@@ -1492,12 +1494,12 @@ impl App {
                 let row = self.diff_offset + visible_row;
                 if line.kind == LineKind::Header && self.context_gap_action(row, 0).is_some() {
                     let area = Rect::new(
-                        columns[1].x,
-                        columns[1].y + visible_row as u16,
-                        columns[1].width,
+                        code_area.x,
+                        code_area.y + visible_row as u16,
+                        code_area.width,
                         1,
                     )
-                    .intersection(columns[1]);
+                    .intersection(code_area);
                     self.draw_gap_controls(frame, area, row, &line.text);
                 }
             }
@@ -1508,6 +1510,7 @@ impl App {
                 inner,
             );
         }
+        self.draw_minimap(frame, minimap_area, &file.lines);
     }
 
     fn draw_picker(&self, frame: &mut Frame, picker: &Picker) {
