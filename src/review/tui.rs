@@ -259,6 +259,8 @@ struct App {
     exit_requested: bool,
     // 未コミットのみを表示する前の base / head。戻るときに使う。
     worktree_return: Option<(String, String)>,
+    // 右ペインで Esc を 1 回押した状態。もう一度 Esc を押すとファイル一覧へ戻る
+    esc_armed: bool,
 }
 
 pub(super) fn run(
@@ -309,6 +311,7 @@ pub(super) fn run(
         file_pane_percent: DEFAULT_FILE_PANE_PERCENT,
         exit_requested: false,
         worktree_return: None,
+        esc_armed: false,
     };
     app.select_first_tree_file();
     let mut screen = Screen::enter()?;
@@ -655,6 +658,19 @@ impl App {
             return true;
         }
         self.error = None;
+        if key.code != KeyCode::Esc {
+            self.esc_armed = false;
+        } else if self.focus == Focus::Diff && matches!(self.overlay, Overlay::None) {
+            // 差分では、1 回目の Esc で検索や選択などを解除し、続けてもう一度押したときだけ一覧へ戻る
+            if std::mem::take(&mut self.esc_armed) {
+                self.focus = Focus::Files;
+            } else {
+                self.code_cursor_key(key);
+                self.query.clear();
+                self.esc_armed = true;
+            }
+            return false;
+        }
         if key.modifiers == KeyModifiers::ALT && self.can_resize_panes() {
             match key.code {
                 KeyCode::Left | KeyCode::Right => {
@@ -1165,7 +1181,9 @@ impl App {
             let (text, color) = self.error.as_ref().map_or_else(
                 || {
                     (
-                        if self.browser_loading_source() || self.head_source_job.is_some() {
+                        if self.esc_armed {
+                            "もう一度 Esc を押すとファイル一覧へ戻ります".into()
+                        } else if self.browser_loading_source() || self.head_source_job.is_some() {
                             "ソースを読み込み中…".into()
                         } else if matches!(self.overlay, Overlay::SymbolPicker(_)) {
                             "↑↓ 行 / ←→ 名前 / Enter 定義 / R 使用箇所 / Esc 戻る".into()
@@ -1369,7 +1387,7 @@ impl App {
         let block = code_panel(
             self.diff_view(index),
             &format!(
-                "{path}{}  旧行/新行  Esc:ファイル一覧へ",
+                "{path}{}  旧行/新行  Esc 2回:ファイル一覧へ",
                 if focused { " [操作中]" } else { "" },
             ),
             focused,
@@ -2072,6 +2090,7 @@ mod tests {
             file_pane_percent: DEFAULT_FILE_PANE_PERCENT,
             exit_requested: false,
             worktree_return: None,
+            esc_armed: false,
         };
         (Fixture(path), app)
     }
@@ -2085,6 +2104,17 @@ mod tests {
         let (_fixture, mut app) = app();
         app.selected = 1;
         app.diff_offset = 2;
+        app.horizontal = 8;
+        app.focus = Focus::Diff;
+        app.query = "needle".into();
+        // 1 回目は検索を解除するだけで、右ペインに留まる
+        assert!(!press(&mut app, KeyCode::Esc));
+        assert!(app.focus == Focus::Diff);
+        assert!(app.query.is_empty());
+        // ほかのキーを挟むと、また 1 回目から数え直す
+        press(&mut app, KeyCode::Char('l'));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.focus == Focus::Diff);
         app.horizontal = 8;
         for _ in 0..2 {
             assert!(!press(&mut app, KeyCode::Esc));
