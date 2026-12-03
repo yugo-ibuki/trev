@@ -145,6 +145,11 @@ impl Expanded {
                 end = (start.0 + oc, start.1 + nc);
                 seen = true;
             }
+            // ファイル全体では行が途切れずにつながるので、ハンク見出し（@@ … @@）は出さない。
+            // 「new file mode」などのファイルの情報の行は残す
+            if self.full && line.kind == LineKind::Header && hunk(&line.text).is_some() {
+                continue;
+            }
             self.file.lines.push(line);
         }
         if seen {
@@ -924,6 +929,25 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn full_file_view_hides_hunk_headers_but_diff_view_keeps_them() {
+        let (_fixture, app) = expanded();
+        let file = app.comparison.files[0].clone();
+        let mut source = String::new();
+        for number in 1..=60 {
+            source.push_str(&format!("line {number}\n"));
+        }
+        let mut e = Expanded::new(app.original_color_key(0), file, source);
+        let has_hunk = |e: &Expanded| e.file.lines.iter().any(|line| line.text.starts_with("@@"));
+        assert!(has_hunk(&e));
+        e.full = true;
+        e.rebuild();
+        assert!(!has_hunk(&e));
+        e.full = false;
+        e.rebuild();
+        assert!(has_hunk(&e));
+    }
+
     #[test]
     fn metadata_only_text_can_expand_without_interpreting_hunk_shaped_code() {
         let (_fixture, app) = expanded();
