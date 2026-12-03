@@ -15,6 +15,7 @@ pub(super) enum MouseAction {
     /// 折りたたみの案内の行
     OpenFold(usize),
     Quit,
+    ToggleFlatFiles,
     /// 検索中でも 1 回で操作ヘルプを閉じる
     CloseHelp,
     History,
@@ -152,6 +153,7 @@ impl App {
             MouseAction::Minimap(line) => self.jump_from_minimap(line),
             MouseAction::OpenFold(row) => self.open_fold_row(row),
             MouseAction::Quit => self.exit_requested = true,
+            MouseAction::ToggleFlatFiles => self.toggle_flat_files(),
             MouseAction::CloseHelp => {
                 self.help_editing = false;
                 self.overlay = Overlay::None;

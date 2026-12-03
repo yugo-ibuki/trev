@@ -270,6 +270,8 @@ struct App {
     help_query: String,
     help_caret: SearchCaret,
     help_editing: bool,
+    // 変更ファイルをツリーではなく、フルパスの羅列で表示する
+    flat_files: bool,
 }
 
 pub(super) fn run(
@@ -324,6 +326,7 @@ pub(super) fn run(
         help_query: String::new(),
         help_caret: SearchCaret::default(),
         help_editing: false,
+        flat_files: false,
     };
     app.select_first_tree_file();
     let mut screen = Screen::enter()?;
@@ -715,6 +718,10 @@ impl App {
             }
             if key.code == KeyCode::Char('p') {
                 self.start_path_filter();
+                return false;
+            }
+            if key.code == KeyCode::Char('t') && !self.file_browser.active {
+                self.toggle_flat_files();
                 return false;
             }
             if self.file_browser.active && self.file_browser_key(key.code) {
@@ -1181,10 +1188,19 @@ impl App {
             let mut buttons = if head_source_open {
                 vec![("差分に戻る", MouseAction::Key(KeyCode::Char('A')))]
             } else {
-                vec![
+                let mut buttons = vec![
                     (next_mode, MouseAction::ToggleFileBrowser),
                     ("パス絞り込み", MouseAction::PathFilter),
-                ]
+                ];
+                if !self.file_browser.active {
+                    let layout = if self.flat_files {
+                        "ツリー表示"
+                    } else {
+                        "一覧表示"
+                    };
+                    buttons.push((layout, MouseAction::ToggleFlatFiles));
+                }
+                buttons
             };
             if matches!(self.overlay, Overlay::None) {
                 if let Some(expanded) = self.current().and_then(|i| self.expanded_file(i)) {
@@ -1357,14 +1373,13 @@ impl App {
 
     fn draw_files(&self, frame: &mut Frame, area: Rect) {
         let visible = self.visible();
-        let block = panel(
-            if self.focus == Focus::Files {
-                "変更ファイル [操作中]"
-            } else {
-                "変更ファイル"
-            },
-            self.focus == Focus::Files,
-        );
+        let title = match (self.flat_files, self.focus == Focus::Files) {
+            (true, true) => "変更ファイル（一覧） [操作中]",
+            (true, false) => "変更ファイル（一覧）",
+            (false, true) => "変更ファイル [操作中]",
+            (false, false) => "変更ファイル",
+        };
+        let block = panel(title, self.focus == Focus::Files);
         if visible.is_empty() {
             frame.render_widget(
                 Paragraph::new(if !self.file_browser.query.is_empty() {
@@ -1398,19 +1413,19 @@ impl App {
                     ),
                     TreeRow::File { depth, index } => {
                         let file = &self.comparison.files[*index];
-                        (
-                            *depth,
-                            format!(
-                                "{} {} {}",
-                                if self.viewed.is_viewed(&self.comparison, file) {
-                                    "✓"
-                                } else {
-                                    "□"
-                                },
-                                file.status,
-                                clean(file.path().rsplit('/').next().unwrap_or_default())
-                            ),
-                        )
+                        let mark = if self.viewed.is_viewed(&self.comparison, file) {
+                            "✓"
+                        } else {
+                            "□"
+                        };
+                        let name = if self.flat_files {
+                            // 枠と「✓ M 」の分を除いた幅に収まらなければ、ファイル名の側を残す
+                            let width = usize::from(area.width).saturating_sub(6);
+                            path_tail(&clean(file.path()), width)
+                        } else {
+                            clean(file.path().rsplit('/').next().unwrap_or_default())
+                        };
+                        (*depth, format!("{mark} {} {name}", file.status))
                     }
                 };
                 // Keep a name visible even when a deep tree is shown in a narrow pane.
@@ -1966,6 +1981,27 @@ fn shifted(position: usize, delta: isize, count: usize) -> usize {
         .min(count.saturating_sub(1))
 }
 
+/// 幅に収まらないパスは先頭を「…」に置き換え、末尾（ファイル名の側）を残す。
+fn path_tail(path: &str, width: usize) -> String {
+    if Span::raw(path).width() <= width {
+        return path.to_owned();
+    }
+    let mut tail: Vec<char> = Vec::new();
+    let mut used = 1; // 「…」の分
+    for c in path.chars().rev() {
+        let mut buffer = [0; 4];
+        let cells = Span::raw(&*c.encode_utf8(&mut buffer)).width();
+        if used + cells > width {
+            break;
+        }
+        used += cells;
+        tail.push(c);
+    }
+    tail.reverse();
+    let tail: String = tail.into_iter().collect();
+    format!("…{tail}")
+}
+
 fn clean(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -2186,6 +2222,7 @@ mod tests {
             help_query: String::new(),
             help_caret: SearchCaret::default(),
             help_editing: false,
+            flat_files: false,
         };
         (Fixture(path), app)
     }

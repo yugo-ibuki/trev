@@ -94,6 +94,20 @@ impl FileTree {
 
 impl App {
     pub(super) fn tree_rows(&self, collapsed: &HashSet<String>) -> Vec<Row> {
+        if self.flat_files {
+            // 羅列ではフォルダの行を作らず、ファイルをパス順に並べる
+            let mut indexes = self.visible();
+            indexes.sort_by(|a, b| {
+                let a = self.comparison.files[*a].path();
+                let b = self.comparison.files[*b].path();
+                a.cmp(b)
+            });
+            let mut rows = Vec::new();
+            for index in indexes {
+                rows.push(Row::File { depth: 0, index });
+            }
+            return rows;
+        }
         FileTree::new(
             self.visible()
                 .into_iter()
@@ -204,6 +218,15 @@ impl App {
         }) {
             return;
         }
+        self.folder = None;
+        if let Some(index) = self.current() {
+            self.reveal_file(index);
+        }
+    }
+
+    /// 変更ファイルの表示を、ツリーとフルパスの羅列で切り替える。選んでいるファイルはそのまま。
+    pub(super) fn toggle_flat_files(&mut self) {
+        self.flat_files = !self.flat_files;
         self.folder = None;
         if let Some(index) = self.current() {
             self.reveal_file(index);
@@ -381,5 +404,54 @@ mod tests {
             .collect::<String>();
         assert!(rendered.contains("b.rs"));
         assert!(!rendered.contains("src/b.rs"));
+    }
+
+    #[test]
+    fn t_switches_to_a_flat_list_of_full_paths_and_back() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let (_fixture, mut app) = nested_app();
+        app.focus = Focus::Files;
+        app.selected = 1;
+        press(&mut app, KeyCode::Char('t'));
+        assert!(app.flat_files);
+        assert_eq!(
+            app.tree_rows(&app.collapsed),
+            vec![
+                Row::File { depth: 0, index: 2 },
+                Row::File { depth: 0, index: 1 },
+                Row::File { depth: 0, index: 0 },
+            ]
+        );
+        // 選んでいたファイルはそのまま
+        assert_eq!(app.current(), Some(1));
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.current(), Some(0));
+
+        let render = |app: &App, width: u16| {
+            let mut terminal = Terminal::new(TestBackend::new(width, 10)).unwrap();
+            terminal
+                .draw(|frame| app.draw_files(frame, frame.area()))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let mut rows = Vec::new();
+            for y in 0..buffer.area.height {
+                let mut row = String::new();
+                for x in 0..buffer.area.width {
+                    row.push_str(buffer[(x, y)].symbol());
+                }
+                rows.push(row);
+            }
+            rows.join("\n")
+        };
+        let wide = render(&app, 40);
+        assert!(wide.contains("src/nested/a.rs"));
+        assert!(wide.contains("src/b.rs"));
+        // 狭いときは先頭を省き、ファイル名の側を残す
+        let narrow = render(&app, 16);
+        assert!(narrow.contains("…sted/a.rs"), "{narrow}");
+
+        press(&mut app, KeyCode::Char('t'));
+        assert!(!app.flat_files);
+        assert!(matches!(app.tree_rows(&app.collapsed)[0], Row::Dir { .. }));
     }
 }
