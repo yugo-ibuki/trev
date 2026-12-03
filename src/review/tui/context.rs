@@ -44,20 +44,6 @@ pub(super) struct OpenedContext {
     folded: HashSet<fold::FoldKey>,
 }
 
-fn hunk(text: &str) -> Option<(u32, u32, u32, u32)> {
-    let mut parts = text.strip_prefix("@@ ")?.split_whitespace();
-    fn side(s: &str) -> Option<(u32, u32)> {
-        let mut p = s.get(1..)?.split(',');
-        Some((
-            p.next()?.parse().ok()?,
-            p.next().map_or(Some(1), |n| n.parse().ok())?,
-        ))
-    }
-    let (old, oc) = side(parts.next()?)?;
-    let (new, nc) = side(parts.next()?)?;
-    Some((old, oc, new, nc))
-}
-
 impl Expanded {
     pub(super) fn is_full(&self) -> bool {
         self.full
@@ -138,38 +124,23 @@ impl Expanded {
         let mut end = (1u32, 1u32);
         let mut seen = false;
         for line in self.original.lines.clone() {
-            if let Some((old, oc, new, nc)) = (line.kind == LineKind::Header)
-                .then(|| hunk(&line.text))
-                .flatten()
-            {
-                // A zero-count side names the line before the insertion/deletion.
-                let start = (old + u32::from(oc == 0), new + u32::from(nc == 0));
-                let old_gap = start.0.saturating_sub(end.0);
-                let new_gap = start.1.saturating_sub(end.1);
-                if old_gap == new_gap {
-                    self.gap(end.0, end.1, new_gap as usize, !seen, false);
-                }
-                end = (start.0 + oc, start.1 + nc);
-                seen = true;
-            }
-            // ファイル全体では行が途切れずにつながるので、ハンク見出し（@@ … @@）は出さない。
-            // 「new file mode」などのファイルの情報の行は残す
-            if self.full && line.kind == LineKind::Header && hunk(&line.text).is_some() {
+            // 行番号が飛んだ分だけ、旧側・新側に共通の省略区間がある。
+            let gap = if let Some(old) = line.old_line {
+                old.saturating_sub(end.0)
+            } else if let Some(new) = line.new_line {
+                new.saturating_sub(end.1)
+            } else {
+                self.file.lines.push(line);
                 continue;
-            }
+            };
+            self.gap(end.0, end.1, gap as usize, !seen, false);
+            end.0 += gap + u32::from(line.old_line.is_some());
+            end.1 += gap + u32::from(line.new_line.is_some());
+            seen = true;
             self.file.lines.push(line);
         }
-        if seen {
-            let remaining = self
-                .source
-                .len()
-                .saturating_add(1)
-                .saturating_sub(end.1 as usize);
-            self.gap(end.0, end.1, remaining, false, true);
-        }
-        if !seen {
-            self.gap(1, 1, self.source.len(), false, true);
-        }
+        let remaining = self.source.len().saturating_sub((end.1 - 1) as usize);
+        self.gap(end.0, end.1, remaining, false, true);
         self.apply_folds();
         use std::hash::{Hash, Hasher};
         let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -619,12 +590,6 @@ mod tests {
         let f = &mut app.comparison.files[0];
         f.lines = vec![
             DiffLine {
-                kind: LineKind::Header,
-                text: "@@ -51,2 +51,3 @@".into(),
-                old_line: None,
-                new_line: None,
-            },
-            DiffLine {
                 kind: LineKind::Context,
                 text: "line51".into(),
                 old_line: Some(51),
@@ -647,12 +612,6 @@ mod tests {
                 text: "line53".into(),
                 old_line: None,
                 new_line: Some(53),
-            },
-            DiffLine {
-                kind: LineKind::Header,
-                text: "@@ -103 +104 @@".into(),
-                old_line: None,
-                new_line: None,
             },
             DiffLine {
                 kind: LineKind::Removed,
@@ -889,12 +848,6 @@ mod tests {
         let mut f = app.comparison.files[0].clone();
         f.lines = vec![
             DiffLine {
-                kind: LineKind::Header,
-                text: "@@ -0,0 +1 @@".into(),
-                old_line: None,
-                new_line: None,
-            },
-            DiffLine {
                 kind: LineKind::Added,
                 text: "inserted".into(),
                 old_line: None,
@@ -1036,25 +989,6 @@ mod tests {
             }
         }
     }
-    #[test]
-    fn full_file_view_hides_hunk_headers_but_diff_view_keeps_them() {
-        let (_fixture, app) = expanded();
-        let file = app.comparison.files[0].clone();
-        let mut source = String::new();
-        for number in 1..=60 {
-            source.push_str(&format!("line {number}\n"));
-        }
-        let mut e = Expanded::new(app.original_color_key(0), file, source);
-        let has_hunk = |e: &Expanded| e.file.lines.iter().any(|line| line.text.starts_with("@@"));
-        assert!(has_hunk(&e));
-        e.full = true;
-        e.rebuild();
-        assert!(!has_hunk(&e));
-        e.full = false;
-        e.rebuild();
-        assert!(has_hunk(&e));
-    }
-
     #[test]
     fn metadata_only_text_can_expand_without_interpreting_hunk_shaped_code() {
         let (_fixture, app) = expanded();

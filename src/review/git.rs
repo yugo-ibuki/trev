@@ -495,12 +495,6 @@ fn parse_lines(patch: &str) -> Result<Vec<DiffLine>> {
             old = hunk_start(parts.next())?;
             new = hunk_start(parts.next())?;
             in_hunk = true;
-            lines.push(DiffLine {
-                kind: LineKind::Header,
-                text: line.into(),
-                old_line: None,
-                new_line: None,
-            });
             continue;
         }
         let (kind, body, old_line, new_line) = if in_hunk {
@@ -608,19 +602,18 @@ mod tests {
     }
 
     #[test]
-    fn display_omits_file_metadata_and_preserves_hunk_markers() {
+    fn display_omits_hunk_headers_and_preserves_line_numbers() {
         let patch = "diff --git a/file b/file\nold mode 100644\nnew mode 100755\nindex abc..def\n--- a/file\n+++ b/file\n@@ -2 +2 @@\n--- content\n+++ content\n";
         let lines = parse_lines(patch).unwrap();
-        assert_eq!(lines.len(), 5);
+        assert_eq!(lines.len(), 4);
         assert_eq!(lines[0].text, "old mode 100644");
         assert_eq!(lines[1].text, "new mode 100755");
-        assert_eq!(lines[2].text, "@@ -2 +2 @@");
-        assert_eq!(lines[3].kind, LineKind::Removed);
-        assert_eq!(lines[3].text, "-- content");
-        assert_eq!(lines[3].old_line, Some(2));
-        assert_eq!(lines[4].kind, LineKind::Added);
-        assert_eq!(lines[4].text, "++ content");
-        assert_eq!(lines[4].new_line, Some(2));
+        assert_eq!(lines[2].kind, LineKind::Removed);
+        assert_eq!(lines[2].text, "-- content");
+        assert_eq!(lines[2].old_line, Some(2));
+        assert_eq!(lines[3].kind, LineKind::Added);
+        assert_eq!(lines[3].text, "++ content");
+        assert_eq!(lines[3].new_line, Some(2));
     }
 
     #[test]
