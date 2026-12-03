@@ -15,6 +15,8 @@ pub(super) enum MouseAction {
     /// 折りたたみの案内の行
     OpenFold(usize),
     Quit,
+    /// 検索中でも 1 回で操作ヘルプを閉じる
+    CloseHelp,
     History,
     SelectRow(usize),
     SelectTab(usize),
@@ -150,6 +152,10 @@ impl App {
             MouseAction::Minimap(line) => self.jump_from_minimap(line),
             MouseAction::OpenFold(row) => self.open_fold_row(row),
             MouseAction::Quit => self.exit_requested = true,
+            MouseAction::CloseHelp => {
+                self.help_editing = false;
+                self.overlay = Overlay::None;
+            }
             MouseAction::Compare => {
                 self.main_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
             }

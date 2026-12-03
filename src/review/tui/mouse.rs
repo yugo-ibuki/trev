@@ -475,7 +475,7 @@ mod tests {
             .mouse_targets
             .borrow()
             .iter()
-            .find(|(_, action)| *action == MouseAction::Key(KeyCode::Esc))
+            .find(|(_, action)| *action == MouseAction::CloseHelp)
             .unwrap()
             .0;
         let click = |kind| MouseEvent {

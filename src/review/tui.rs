@@ -263,6 +263,10 @@ struct App {
     worktree_return: Option<(String, String)>,
     // 右ペインで Esc を 1 回押した状態。もう一度 Esc を押すとファイル一覧へ戻る
     esc_armed: bool,
+    // 操作ヘルプの検索語と、入力中かどうか
+    help_query: String,
+    help_caret: SearchCaret,
+    help_editing: bool,
 }
 
 pub(super) fn run(
@@ -314,6 +318,9 @@ pub(super) fn run(
         exit_requested: false,
         worktree_return: None,
         esc_armed: false,
+        help_query: String::new(),
+        help_caret: SearchCaret::default(),
+        help_editing: false,
     };
     app.select_first_tree_file();
     let mut screen = Screen::enter()?;
@@ -744,7 +751,32 @@ impl App {
             Overlay::SymbolPicker(picker) => self.symbol_picker_key(key, picker),
             Overlay::Symbols(search) => self.symbols_key(key, search),
             Overlay::Help(mut offset) => {
+                if self.help_editing {
+                    match key.code {
+                        KeyCode::Esc => {
+                            self.help_editing = false;
+                            self.help_query.clear();
+                        }
+                        KeyCode::Enter => self.help_editing = false,
+                        _ => {
+                            if self.help_caret.edit(&mut self.help_query, key, 256) {
+                                offset = 0;
+                            }
+                        }
+                    }
+                    self.overlay = Overlay::Help(offset);
+                    return false;
+                }
                 match key.code {
+                    KeyCode::Char('/') => {
+                        self.help_editing = true;
+                        self.help_caret = SearchCaret::default();
+                    }
+                    // 検索中の 1 回目の Esc は検索の解除だけにする
+                    KeyCode::Esc if !self.help_query.is_empty() => {
+                        self.help_query.clear();
+                        offset = 0;
+                    }
                     KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => return false,
                     KeyCode::Up | KeyCode::Char('k') => offset = offset.saturating_sub(1),
                     KeyCode::Down | KeyCode::Char('j') => {
@@ -966,7 +998,11 @@ impl App {
             }
             // q は w などの近くにあり誤って押しやすいので、終了には使わない。Vim と同じく :q で終了する
             KeyCode::Char(':') => self.overlay = Overlay::Command(String::new()),
-            KeyCode::Char('?') => self.overlay = Overlay::Help(0),
+            KeyCode::Char('?') => {
+                self.help_query.clear();
+                self.help_editing = false;
+                self.overlay = Overlay::Help(0);
+            }
             KeyCode::Esc => self.focus = Focus::Files,
             KeyCode::Tab | KeyCode::BackTab => {
                 self.focus = if self.focus == Focus::Files {
@@ -2131,6 +2167,9 @@ mod tests {
             exit_requested: false,
             worktree_return: None,
             esc_armed: false,
+            help_query: String::new(),
+            help_caret: SearchCaret::default(),
+            help_editing: false,
         };
         (Fixture(path), app)
     }
