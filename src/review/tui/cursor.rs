@@ -81,6 +81,14 @@ impl Rows<'_> {
 }
 
 impl CodeCursor {
+    /// 指定した行の先頭にカーソルを置く。
+    pub(super) fn at_row(row: usize) -> Self {
+        Self {
+            position: Some(Position { row, byte: 0 }),
+            ..Default::default()
+        }
+    }
+
     pub(super) fn cancel_pending(&mut self) {
         self.pending_g = false;
         self.pending_inner = false;

@@ -144,6 +144,9 @@ struct Source {
     cursor: cursor::CodeCursor,
 }
 
+/// ソースを開いたとき、目的の行の上に残す行数（周りのコードも見えるようにする）
+const SOURCE_CONTEXT_ABOVE: usize = 5;
+
 impl Source {
     fn new(commit: String, path: String, line: u32, text: String) -> Self {
         let lines: Vec<String> = text.lines().map(clean).collect();
@@ -167,12 +170,12 @@ impl Source {
             from_diff: false,
             path,
             lines,
-            offset: matched,
+            offset: matched.saturating_sub(SOURCE_CONTEXT_ABOVE),
             matched,
             horizontal: 0,
             colors: None,
             colors_job,
-            cursor: Default::default(),
+            cursor: cursor::CodeCursor::at_row(matched),
         }
     }
 

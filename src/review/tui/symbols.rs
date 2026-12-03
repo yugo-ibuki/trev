@@ -214,7 +214,8 @@ impl App {
             .enumerate()
             .map(|(index, text)| PickLine::new(text, &source.path, false, (index + 1) as u32))
             .collect();
-        let selected = source.offset.min(source.lines.len().saturating_sub(1));
+        let row = source.cursor.position.map_or(source.offset, |position| position.row);
+        let selected = row.min(source.lines.len().saturating_sub(1));
         self.overlay = Overlay::SymbolPicker(Box::new(SymbolPicker {
             lines,
             selected,
@@ -902,7 +903,7 @@ mod tests {
         assert!(search.job.is_some());
         press(&mut app, KeyCode::Esc);
         assert!(matches!(&app.overlay, Overlay::Source(source)
-            if source.offset == 1 && source.horizontal == 9 && source.commit == "immutable"));
+            if source.offset == 0 && source.horizontal == 9 && source.commit == "immutable"));
     }
 
     #[test]
@@ -1107,7 +1108,8 @@ mod tests {
             panic!()
         };
         assert_eq!(source.commit, "anothercommit");
-        assert_eq!(source.offset, 1);
+        assert_eq!(source.offset, 0);
+        assert_eq!(source.matched, 1);
         assert_eq!(source.path, "found.py");
         // Searches can be nested from the matched source and return one level at a time.
         press(&mut app, KeyCode::Char('R'));
@@ -1124,7 +1126,7 @@ mod tests {
             panic!()
         };
         assert_eq!(source.path, "unmodified.py");
-        assert_eq!(source.offset, 2);
+        assert_eq!(source.offset, 0);
         assert_eq!(source.horizontal, 8);
     }
 

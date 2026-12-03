@@ -668,7 +668,8 @@ mod tests {
             if source.from_diff && source.commit == "headcommit" && source.path == "a.rs"
             && source.lines.len() == 155 && source.lines.first().unwrap() == "line1"
             && source.lines[51] == "line52" && !source.lines.iter().any(|line| line == "old")
-            && source.offset == 51));
+            && source.offset == 46
+                && source.cursor.position.map(|p| p.row) == Some(51)));
         assert!(app.focus == Focus::Diff);
         let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
         let buffer = terminal.draw(|frame| app.draw(frame)).unwrap().buffer;
