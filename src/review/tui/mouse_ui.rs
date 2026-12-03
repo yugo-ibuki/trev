@@ -12,6 +12,8 @@ pub(super) enum MouseAction {
     Worktree,
     /// ミニマップの行。値はその行が表す差分の先頭行
     Minimap(usize),
+    /// 折りたたみの案内の行
+    OpenFold(usize),
     History,
     SelectRow(usize),
     SelectTab(usize),
@@ -145,6 +147,7 @@ impl App {
             MouseAction::History => self.history.enabled = !self.history.enabled,
             MouseAction::Worktree => self.toggle_worktree(),
             MouseAction::Minimap(line) => self.jump_from_minimap(line),
+            MouseAction::OpenFold(row) => self.open_fold_row(row),
             MouseAction::Compare => {
                 self.main_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
             }

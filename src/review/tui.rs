@@ -112,6 +112,7 @@ use file_tree::Row as TreeRow;
 mod blame;
 mod context;
 mod cursor;
+mod fold;
 mod help;
 mod intraline;
 mod minimap;
@@ -1507,6 +1508,15 @@ impl App {
                     )
                     .intersection(code_area);
                     self.draw_gap_controls(frame, area, row, &line.text);
+                } else if line.kind == LineKind::Header && self.is_fold_summary(row) {
+                    let area = Rect::new(
+                        code_area.x,
+                        code_area.y + visible_row as u16,
+                        code_area.width,
+                        1,
+                    )
+                    .intersection(code_area);
+                    self.register_click(area, MouseAction::OpenFold(row));
                 }
             }
         }

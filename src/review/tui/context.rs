@@ -21,11 +21,20 @@ pub(super) struct Expanded {
     pub(super) gaps: HashMap<usize, Gap>,
     revealed: HashMap<(u32, u32), (usize, usize)>,
     full: bool,
+    /// 閉じているブロックの先頭の行
+    pub(super) folded: HashSet<fold::FoldKey>,
+    /// 折りたたむ前の行。ブロックの範囲はこの行で決める
+    unfolded: Vec<DiffLine>,
+    /// 表示する行ごとの、折りたたむ前の行の位置。折りたたみの案内の行は None
+    origins: Vec<Option<usize>>,
+    /// 折りたたみの案内の行の位置から、そのブロックのキーを引く表
+    pub(super) fold_summaries: HashMap<usize, fold::FoldKey>,
 }
 
 pub(super) struct OpenedContext {
     revealed: HashMap<(u32, u32), (usize, usize)>,
     full: bool,
+    folded: HashSet<fold::FoldKey>,
 }
 
 fn hunk(text: &str) -> Option<(u32, u32, u32, u32)> {
@@ -56,6 +65,10 @@ impl Expanded {
             gaps: HashMap::new(),
             revealed: HashMap::new(),
             full: false,
+            folded: HashSet::new(),
+            unfolded: Vec::new(),
+            origins: Vec::new(),
+            fold_summaries: HashMap::new(),
         };
         result.rebuild();
         result
@@ -112,7 +125,7 @@ impl Expanded {
             });
         }
     }
-    fn rebuild(&mut self) {
+    pub(super) fn rebuild(&mut self) {
         self.file.lines.clear();
         self.gaps.clear();
         let mut end = (1u32, 1u32);
@@ -145,6 +158,7 @@ impl Expanded {
         if !seen {
             self.gap(1, 1, self.source.len(), false, true);
         }
+        self.apply_folds();
         use std::hash::{Hash, Hasher};
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         for line in &self.file.lines {
@@ -153,6 +167,47 @@ impl Expanded {
             line.new_line.hash(&mut hash);
         }
         self.file.digest = format!("{}:context:{}", self.key.digest, hash.finish());
+    }
+}
+
+impl Expanded {
+    /// 閉じたブロックを案内の行に置き換え、省略区間の行の位置も付け直す。
+    fn apply_folds(&mut self) {
+        self.unfolded = std::mem::take(&mut self.file.lines);
+        let (shown, origins, summaries) = fold::apply_folds(&self.unfolded, &self.folded);
+        let mut gaps = HashMap::new();
+        for (row, origin) in origins.iter().enumerate() {
+            if let Some(gap) = origin.and_then(|origin| self.gaps.get(&origin)) {
+                gaps.insert(row, *gap);
+            }
+        }
+        self.gaps = gaps;
+        self.file.lines = shown;
+        self.origins = origins;
+        self.fold_summaries = summaries;
+    }
+
+    pub(super) fn unfolded_lines(&self) -> &[DiffLine] {
+        &self.unfolded
+    }
+
+    /// 表示中の行に対応する、折りたたむ前の行の位置。
+    pub(super) fn unfolded_index(&self, row: usize) -> Option<usize> {
+        self.origins.get(row).copied().flatten()
+    }
+
+    /// 折りたたむ前の行が表示される位置。閉じたブロックの中なら、そのブロックの先頭の位置。
+    pub(super) fn visible_row(&self, line: usize) -> Option<usize> {
+        let mut nearest = None;
+        for (row, origin) in self.origins.iter().enumerate() {
+            match origin {
+                Some(origin) if *origin == line => return Some(row),
+                Some(origin) if *origin < line => nearest = Some(row),
+                Some(_) => break,
+                None => {}
+            }
+        }
+        nearest
     }
 }
 
@@ -223,12 +278,16 @@ impl App {
                     .filter(|&i| expanded.key == self.original_color_key(i))
                 {
                     if let Some(previous) = self.expanded.take() {
-                        if previous.full || !previous.revealed.is_empty() {
+                        if previous.full
+                            || !previous.revealed.is_empty()
+                            || !previous.folded.is_empty()
+                        {
                             self.context_history.insert(
                                 previous.key,
                                 OpenedContext {
                                     revealed: previous.revealed,
                                     full: previous.full,
+                                    folded: previous.folded,
                                 },
                             );
                         }
@@ -236,6 +295,7 @@ impl App {
                     if let Some(opened) = self.context_history.remove(&expanded.key) {
                         expanded.revealed = opened.revealed;
                         expanded.full = opened.full;
+                        expanded.folded = opened.folded;
                         expanded.rebuild();
                     }
                     let original = &self.comparison.files[index].lines;

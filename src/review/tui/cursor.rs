@@ -565,10 +565,16 @@ impl App {
             }
             return true;
         }
-        if std::mem::take(&mut cursor.pending_z) && matches!(key.code, KeyCode::Char('e' | 'E')) {
-            self.put_cursor(cursor);
-            self.expand_visible_gap(key.code == KeyCode::Char('E'));
-            return true;
+        if std::mem::take(&mut cursor.pending_z) {
+            if let KeyCode::Char(command @ ('e' | 'E' | 'a' | 'c' | 'o' | 'M' | 'R')) = key.code {
+                self.put_cursor(cursor);
+                if matches!(command, 'e' | 'E') {
+                    self.expand_visible_gap(command == 'E');
+                } else {
+                    self.fold_command(command);
+                }
+                return true;
+            }
         }
         if let KeyCode::Char(c @ '0'..='9') = key.code {
             if c != '0' || cursor.count > 0 {
