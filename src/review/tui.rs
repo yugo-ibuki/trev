@@ -273,6 +273,7 @@ struct App {
     help_editing: bool,
     // 変更ファイルをツリーではなく、フルパスの羅列で表示する
     flat_files: bool,
+    combined_diff: bool,
 }
 
 pub(super) fn run(
@@ -328,6 +329,7 @@ pub(super) fn run(
         help_caret: SearchCaret::default(),
         help_editing: false,
         flat_files: false,
+        combined_diff: false,
     };
     app.select_first_tree_file();
     let mut screen = Screen::enter()?;
@@ -612,21 +614,23 @@ impl App {
             self.error = Some("検索語が空です。/ で入力してください".into());
             return;
         }
-        let lines = &self.display_file(index).lines;
-        let matches: Vec<usize> = lines
-            .iter()
-            .enumerate()
-            .filter(|(_, line)| {
-                line.kind != LineKind::Header && clean(&line.text).contains(&self.query)
-            })
-            .map(|(index, _)| index)
-            .collect();
-        let height = self.page_height.max(1);
+        let files = if self.combined() { self.visible() } else { vec![index] };
+        let mut matches = Vec::new();
+        for file in files {
+            for (row, line) in self.display_file(file).lines.iter().enumerate() {
+                if line.kind != LineKind::Header && clean(&line.text).contains(&self.query) {
+                    matches.push((file, row));
+                }
+            }
+        }
+        let heading = usize::from(self.combined() && self.diff_offset == 0);
+        let height = self.page_height.saturating_sub(heading).max(1);
         let visible = self.diff_offset..self.diff_offset.saturating_add(height);
         let start = self.cursor.position
             .map(|p| p.row)
             .filter(|row| visible.contains(row))
             .unwrap_or(self.diff_offset);
+        let start = (index, start);
         let found = if backwards {
             matches
                 .iter()
@@ -639,9 +643,13 @@ impl App {
                 .find(|&&line| line > start || (include_current && line == start))
                 .or_else(|| matches.first())
         };
-        if let Some(&offset) = found {
+        if let Some(&(file, offset)) = found {
+            if file != index {
+                self.select_page_file(file);
+            }
+            let lines = &self.display_file(file).lines;
             let text = clean(&lines[offset].text);
-            if !visible.contains(&offset) {
+            if file != index || !visible.contains(&offset) {
                 let last_page = lines.len().saturating_sub(height);
                 self.diff_offset = offset.saturating_sub(height / 2).min(last_page);
             }
@@ -1018,6 +1026,12 @@ impl App {
             KeyCode::Char('E') => self.expand_visible_gap(true),
             KeyCode::Char('a') => self.toggle_full_file(),
             KeyCode::Char('A') => self.open_head_source(),
+            KeyCode::Char('D') if !self.file_browser.active => self.combined_diff = !self.combined_diff,
+            KeyCode::Down | KeyCode::Up | KeyCode::PageDown | KeyCode::PageUp
+                if self.focus == Focus::Diff && self.combined() => {
+                    let steps = if matches!(key.code, KeyCode::PageDown | KeyCode::PageUp) { self.page_height } else { 1 };
+                    self.scroll_combined(matches!(key.code, KeyCode::Up | KeyCode::PageUp), steps);
+                }
             KeyCode::Char('d') => self.open_diff_symbols(SymbolMode::Definitions),
             KeyCode::Char('R') => self.open_diff_symbols(SymbolMode::Usages),
             KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -1224,6 +1238,7 @@ impl App {
                     } else {
                         "一覧表示"
                     };
+                    buttons.insert(0, (if self.combined_diff { "1ファイル表示" } else { "全差分を表示" }, MouseAction::Key(KeyCode::Char('D'))));
                     buttons.push((layout, MouseAction::ToggleFlatFiles));
                 }
                 buttons
@@ -1512,6 +1527,75 @@ impl App {
         }
     }
 
+    fn combined(&self) -> bool {
+        self.combined_diff && !self.file_browser.active
+    }
+
+    fn select_page_file(&mut self, index: usize) {
+        if let Some(selected) = self.visible().iter().position(|&file| file == index) {
+            self.selected = selected;
+            self.reveal_file(index);
+            self.reset_position();
+            self.code_viewport.borrow_mut().take();
+        }
+    }
+
+    fn scroll_combined(&mut self, backwards: bool, steps: usize) {
+        let files = self.visible();
+        let mut selected = self.selected;
+        let mut offset = self.diff_offset;
+        for _ in 0..steps {
+            let Some(&index) = files.get(selected) else { break };
+            if backwards && offset > 0 {
+                offset -= 1;
+            } else if backwards && selected > 0 {
+                selected -= 1;
+                offset = self.display_file(files[selected]).lines.len().saturating_sub(1);
+            } else if !backwards && offset + 1 < self.display_file(index).lines.len() {
+                offset += 1;
+            } else if !backwards && selected + 1 < files.len() {
+                selected += 1;
+                offset = 0;
+            } else {
+                break;
+            }
+        }
+        if selected != self.selected {
+            self.select_page_file(files[selected]);
+        }
+        self.diff_offset = offset;
+    }
+
+    fn draw_combined(&self, frame: &mut Frame, area: Rect, current: usize) {
+        let mut y = area.y;
+        for index in self.visible().into_iter().skip(self.selected) {
+            if y >= area.bottom() { break; }
+            let active = index == current;
+            let offset = if active { self.diff_offset } else { 0 };
+            let file = self.display_file(index);
+            if offset == 0 && (area.height > 1 || !active) {
+                let header = Rect::new(area.x, y, area.width, 1);
+                let title = format!("── {}", clean(file.path()));
+                frame.render_widget(Paragraph::new(title).style(Style::default().fg(Color::Cyan)), header);
+                if !active && matches!(self.overlay, Overlay::None) {
+                    self.register_click(header, MouseAction::PageRow(index, 0));
+                }
+                y += 1;
+            }
+            let remaining = file.lines.len().saturating_sub(offset).max(1);
+            let height = remaining.min(usize::from(area.bottom() - y)) as u16;
+            if height == 0 { break; }
+            let rows = Rect::new(area.x, y, area.width, height);
+            self.draw_diff_rows(frame, rows, index, offset, active);
+            if !active && matches!(self.overlay, Overlay::None) {
+                for row in 0..height {
+                    self.register_click(Rect::new(area.x, y + row, area.width, 1), MouseAction::PageRow(index, usize::from(row)));
+                }
+            }
+            y += height;
+        }
+    }
+
     fn draw_diff(&mut self, frame: &mut Frame, area: Rect) {
         let index = self.current();
         let path = index.map_or("", |i| self.comparison.files[i].path());
@@ -1533,6 +1617,15 @@ impl App {
             );
             return;
         };
+        frame.render_widget(block, area);
+        if self.combined() {
+            self.draw_combined(frame, inner, index);
+        } else {
+            self.draw_diff_rows(frame, inner, index, self.diff_offset, true);
+        }
+    }
+
+    fn draw_diff_rows(&self, frame: &mut Frame, inner: Rect, index: usize, offset: usize, active: bool) {
         let file = self.display_file(index);
         let mut gutters = Vec::new();
         let mut lines = Vec::new();
@@ -1555,8 +1648,8 @@ impl App {
             .lines
             .iter()
             .enumerate()
-            .skip(self.diff_offset)
-            .take(self.page_height)
+            .skip(offset)
+            .take(usize::from(inner.height))
         {
             let (sign, color) = match line.kind {
                 LineKind::Added => ('+', Color::Green),
@@ -1595,17 +1688,20 @@ impl App {
             let code = intraline::emphasize_changes(code, &file.lines, line_index);
             lines.push(code);
         }
-        frame.render_widget(block, area);
         let columns = Layout::horizontal([
             Constraint::Length((digits * 2 + 4) as u16),
             Constraint::Min(1),
         ])
         .split(inner);
-        let (code_area, minimap_area) = minimap::split(columns[1]);
-        if matches!(self.overlay, Overlay::None) {
+        let (code_area, minimap_area) = if self.combined() {
+            (columns[1], Rect::default())
+        } else {
+            minimap::split(columns[1])
+        };
+        if active && matches!(self.overlay, Overlay::None) {
             self.record_code_viewport(
                 code_area,
-                self.diff_offset,
+                offset,
                 self.horizontal,
                 &lines,
                 vec![0; lines.len()],
@@ -1616,8 +1712,8 @@ impl App {
         for (visible_row, line) in file
             .lines
             .iter()
-            .skip(self.diff_offset)
-            .take(self.page_height)
+            .skip(offset)
+            .take(usize::from(inner.height))
             .enumerate()
         {
             let background = match line.kind {
@@ -1640,15 +1736,15 @@ impl App {
             Paragraph::new(lines).scroll((0, self.horizontal)),
             code_area,
         );
-        if matches!(self.overlay, Overlay::None) {
+        if active && matches!(self.overlay, Overlay::None) {
             for (visible_row, line) in file
                 .lines
                 .iter()
-                .skip(self.diff_offset)
-                .take(self.page_height)
+                .skip(offset)
+                .take(usize::from(inner.height))
                 .enumerate()
             {
-                let row = self.diff_offset + visible_row;
+                let row = offset + visible_row;
                 if line.kind == LineKind::Header && self.context_gap_action(row, 0).is_some() {
                     let area = Rect::new(
                         code_area.x,
@@ -2257,6 +2353,7 @@ mod tests {
             help_caret: SearchCaret::default(),
             help_editing: false,
             flat_files: false,
+            combined_diff: false,
         };
         (Fixture(path), app)
     }
@@ -2388,6 +2485,34 @@ mod tests {
         assert_eq!(app.diff_offset, 0);
         assert_eq!(app.horizontal, 8);
         assert!(app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+    }
+
+    #[test]
+    fn combined_diff_shows_both_files_and_search_wraps_between_them() {
+        use ratatui::backend::TestBackend;
+        let (_fixture, mut app) = app();
+        press(&mut app, KeyCode::Char('D'));
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let screen: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        for file in &app.comparison.files {
+            assert!(screen.contains(&format!("── {}", file.path())));
+        }
+        press(&mut app, KeyCode::Char('/'));
+        for ch in "needle".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+        for (key, file, row) in [('N', 2, 2), ('n', 0, 0), ('n', 0, 2), ('n', 1, 0)] {
+            press(&mut app, KeyCode::Char(key));
+            assert_eq!(app.current(), Some(file));
+            assert_eq!(app.cursor.position.unwrap().row, row);
+        }
+        press(&mut app, KeyCode::Char('D'));
+        press(&mut app, KeyCode::Char('N'));
+        assert_eq!(app.current(), Some(1));
+        assert_eq!(app.cursor.position.unwrap().row, 2);
     }
 
     #[test]

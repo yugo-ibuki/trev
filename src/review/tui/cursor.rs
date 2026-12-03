@@ -682,6 +682,17 @@ impl App {
                         cursor.word_motion(&self.cursor_rows(), c);
                     }
                     if cursor.position == previous {
+                        if self.combined() && matches!(self.overlay, Overlay::None)
+                            && matches!(c, 'j' | 'k') && cursor.anchor.is_none() {
+                            let files = self.visible();
+                            let next = self.selected.checked_add_signed(if c == 'j' { 1 } else { -1 });
+                            if let Some(index) = next.and_then(|i| files.get(i)) {
+                                self.select_page_file(*index);
+                                cursor = Default::default();
+                                cursor.goto_line(&self.cursor_rows(), None, c == 'k');
+                                continue;
+                            }
+                        }
                         break;
                     }
                 }
