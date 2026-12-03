@@ -113,6 +113,7 @@ mod blame;
 mod context;
 mod cursor;
 mod help;
+mod intraline;
 mod mouse;
 mod mouse_ui;
 use mouse_ui::MouseAction;
@@ -1429,13 +1430,12 @@ impl App {
                 format!("{old:>digits$} {new:>digits$} {sign} "),
                 Style::default().fg(color),
             ));
-            lines.push(code_line(
-                &text,
-                colors
-                    .and_then(|colors| colors.get(line_index))
-                    .and_then(Option::as_ref),
-                style,
-            ));
+            let line_colors = colors
+                .and_then(|colors| colors.get(line_index))
+                .and_then(Option::as_ref);
+            let code = code_line(&text, line_colors, style);
+            let code = intraline::emphasize_changes(code, &file.lines, line_index);
+            lines.push(code);
         }
         frame.render_widget(block, area);
         let columns = Layout::horizontal([
@@ -1453,6 +1453,30 @@ impl App {
             );
         }
         frame.render_widget(Paragraph::new(gutters), columns[0]);
+        // 追加・削除行は右端まで背景色を付ける。文字ごとの強調はこの上に重ねる。
+        for (visible_row, line) in file
+            .lines
+            .iter()
+            .skip(self.diff_offset)
+            .take(self.page_height)
+            .enumerate()
+        {
+            let background = match line.kind {
+                LineKind::Added => intraline::ADDED_LINE,
+                LineKind::Removed => intraline::REMOVED_LINE,
+                LineKind::Header | LineKind::Context => continue,
+            };
+            let row = Rect::new(
+                columns[1].x,
+                columns[1].y + visible_row as u16,
+                columns[1].width,
+                1,
+            )
+            .intersection(columns[1]);
+            frame
+                .buffer_mut()
+                .set_style(row, Style::default().bg(background));
+        }
         frame.render_widget(
             Paragraph::new(lines).scroll((0, self.horizontal)),
             columns[1],
