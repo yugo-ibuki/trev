@@ -112,6 +112,7 @@ use file_tree::Row as TreeRow;
 mod blame;
 mod context;
 mod cursor;
+mod file_kind;
 mod fold;
 mod help;
 mod intraline;
@@ -1406,7 +1407,7 @@ impl App {
                 let (depth, label) = match row {
                     TreeRow::Dir { depth, key, label } => (
                         *depth,
-                        format!(
+                        Line::raw(format!(
                             "{} {}/",
                             if self.collapsed.contains(key) {
                                 "▸"
@@ -1414,7 +1415,7 @@ impl App {
                                 "▾"
                             },
                             clean(label)
-                        ),
+                        )),
                     ),
                     TreeRow::File { depth, index } => {
                         let file = &self.comparison.files[*index];
@@ -1430,14 +1431,22 @@ impl App {
                         } else {
                             clean(file.path().rsplit('/').next().unwrap_or_default())
                         };
-                        (*depth, format!("{mark} {} {name}", file.status))
+                        // ファイル名は種類（コード・テスト・ドキュメント）で色を分ける
+                        let name_style = file_kind::file_name_style(file.path());
+                        let label = Line::from(vec![
+                            Span::raw(format!("{mark} {} ", file.status)),
+                            Span::styled(name, name_style),
+                        ]);
+                        (*depth, label)
                     }
                 };
                 // Keep a name visible even when a deep tree is shown in a narrow pane.
                 let indent = depth
                     .saturating_mul(2)
                     .min(area.width.saturating_sub(12) as usize);
-                ListItem::new(format!("{}{label}", " ".repeat(indent)))
+                let mut spans = vec![Span::raw(" ".repeat(indent))];
+                spans.extend(label.spans);
+                ListItem::new(Line::from(spans))
             })
             .collect();
         let mut state = ListState::default().with_selected(self.tree_selected(&rows));
