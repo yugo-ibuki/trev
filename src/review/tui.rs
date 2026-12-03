@@ -1173,10 +1173,22 @@ impl App {
             .iter()
             .filter(|file| self.viewed.is_viewed(&self.comparison, file))
             .count();
-        let title = format!(
-            "base: {} → head: {}\n確認 {}/{}{}",
-            short_ref(&self.comparison.base),
-            self.head_label(),
+        let (label, color) = if self.comparison.worktree {
+            (" 未コミット差分 ", Color::Yellow)
+        } else {
+            (" ブランチ差分 ", Color::Cyan)
+        };
+        let badge = Style::default()
+            .fg(Color::Black)
+            .bg(color)
+            .add_modifier(Modifier::BOLD);
+        let comparison_line = Line::from(vec![
+            Span::raw(format!("base: {} ", short_ref(&self.comparison.base))),
+            Span::styled(label, badge),
+            Span::raw(format!(" → head: {}", self.head_label())),
+        ]);
+        let progress = format!(
+            "確認 {}/{}{}",
             viewed_count,
             self.comparison.files.len(),
             if self.only_unviewed && !self.file_browser.active {
@@ -1186,7 +1198,8 @@ impl App {
             }
         );
         frame.render_widget(
-            Paragraph::new(title).style(Style::default().fg(Color::Cyan)),
+            Paragraph::new(vec![comparison_line, Line::raw(progress)])
+                .style(Style::default().fg(Color::Cyan)),
             sections[0],
         );
         let head_source_open = matches!(&self.overlay, Overlay::Source(source) if source.from_diff);
