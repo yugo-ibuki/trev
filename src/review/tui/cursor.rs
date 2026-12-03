@@ -589,7 +589,7 @@ impl App {
             if let KeyCode::Char(command @ ('e' | 'E' | 'a' | 'c' | 'o' | 'M' | 'R')) = key.code {
                 self.put_cursor(cursor);
                 if matches!(command, 'e' | 'E') {
-                    self.expand_visible_gap(command == 'E');
+                    self.toggle_gap_above_cursor(command == 'E');
                 } else {
                     self.fold_command(command);
                 }

@@ -19,6 +19,7 @@ pub(super) struct Expanded {
     original: FileDiff,
     file: FileDiff,
     pub(super) gaps: HashMap<usize, Gap>,
+    opened_ends: Vec<(usize, (u32, u32))>, // 全開になった区間の末尾（折りたたみ前の行）
     revealed: HashMap<(u32, u32), (usize, usize)>,
     full: bool,
     /// 閉じているブロックの先頭の行
@@ -56,6 +57,7 @@ impl Expanded {
             original: file.clone(),
             file,
             gaps: HashMap::new(),
+            opened_ends: Vec::new(),
             revealed: HashMap::new(),
             full: false,
             folded: HashSet::new(),
@@ -73,6 +75,7 @@ impl Expanded {
         let (front, back) = self.revealed.get(&(old, new)).copied().unwrap_or_default();
         let front = if self.full { len } else { front.min(len) };
         let back = back.min(len - front);
+        let start_row = self.file.lines.len();
         for offset in 0..front {
             self.context(old, new, offset);
         }
@@ -106,6 +109,9 @@ impl Expanded {
         for offset in len - back..len {
             self.context(old, new, offset);
         }
+        if !self.full && hidden == 0 && self.file.lines.len() > start_row {
+            self.opened_ends.push((self.file.lines.len() - 1, (old, new)));
+        }
     }
     fn context(&mut self, old: u32, new: u32, offset: usize) {
         let n = new + offset as u32;
@@ -121,6 +127,7 @@ impl Expanded {
     pub(super) fn rebuild(&mut self) {
         self.file.lines.clear();
         self.gaps.clear();
+        self.opened_ends.clear();
         let mut end = (1u32, 1u32);
         let mut seen = false;
         for line in self.original.lines.clone() {
@@ -344,6 +351,10 @@ impl App {
         }
     }
     pub(super) fn expand_gap(&mut self, row: usize, all: bool, backwards: bool) -> bool {
+        self.expand_gap_with_anchor(row, all, backwards, false)
+    }
+
+    fn expand_gap_with_anchor(&mut self, row: usize, all: bool, backwards: bool, keep_screen_row: bool) -> bool {
         let Some(index) = self.current() else {
             return false;
         };
@@ -377,7 +388,7 @@ impl App {
             self.diff_offset += amount;
         }
         // 画面はそのままにして、カーソルは同じ行に残す（広げた行の分だけ下にずれることがある）
-        if !self.restore_cursor_anchor(anchor, false) {
+        if !self.restore_cursor_anchor(anchor, keep_screen_row) {
             self.cursor = Default::default();
         }
         true
@@ -437,6 +448,31 @@ impl App {
         self.cursor.position = Some(super::cursor::Position { row, byte });
         true
     }
+    pub(super) fn toggle_gap_above_cursor(&mut self, all: bool) {
+        if !matches!(self.overlay, Overlay::None) {
+            return;
+        }
+        let Some(anchor) = self.cursor_anchor() else { return };
+        let row = self.cursor.position.unwrap().row;
+        let index = self.current().unwrap();
+        let Some(e) = self.expanded_file(index) else { return };
+        let Some(origin) = e.unfolded_index(row) else { return };
+        let hidden = e.gaps.keys().filter(|&&r| r < row).max().copied();
+        let hidden_origin = hidden.and_then(|r| e.unfolded_index(r));
+        let opened = e.opened_ends.iter().rev().find(|(end, _)| *end < origin);
+        if let Some(&(_, key)) = opened.filter(|(end, _)| hidden_origin.is_none_or(|r| *end > r)) {
+            let e = self.expanded.as_mut().unwrap();
+            e.revealed.remove(&key);
+            e.rebuild();
+        } else if let Some(target) = hidden {
+            self.expand_gap_with_anchor(target, all, true, true);
+            return;
+        } else {
+            return;
+        }
+        self.restore_cursor_anchor(Some(anchor), true);
+    }
+
     pub(super) fn expand_visible_gap(&mut self, all: bool) {
         let Some(index) = self.current() else { return };
         if let Some((row, top)) = self
@@ -897,6 +933,26 @@ mod tests {
         let cursor_line = &app.display_file(0).lines[cursor_row];
         assert_eq!((cursor_line.old_line, cursor_line.new_line), line);
         assert_eq!(cursor_row - app.diff_offset, screen_row);
+    }
+
+    #[test]
+    fn cursor_opens_and_closes_the_nearest_preceding_gap() {
+        let (_fixture, mut app) = expanded();
+        let row = app.display_file(0).lines.iter().position(|l| l.new_line == Some(104)).unwrap();
+        app.cursor.position = Some(super::super::cursor::Position { row, byte: 2 });
+        app.toggle_gap_above_cursor(false);
+        let e = app.expanded_file(0).unwrap();
+        assert_eq!(e.revealed.get(&(53, 54)), Some(&(0, 20)));
+        assert!(e.gaps.contains_key(&0));
+        app.toggle_gap_above_cursor(true);
+        assert_eq!(app.expanded_file(0).unwrap().gaps.len(), 2);
+        app.toggle_gap_above_cursor(false);
+        let e = app.expanded_file(0).unwrap();
+        assert!(e.revealed.is_empty());
+        assert_eq!(e.gaps.len(), 3);
+        let cursor = app.cursor.position.unwrap();
+        assert_eq!(e.file.lines[cursor.row].new_line, Some(104));
+        assert_eq!(cursor.byte, 2);
     }
 
     #[test]
