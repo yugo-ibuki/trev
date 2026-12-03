@@ -1254,7 +1254,7 @@ impl App {
                         } else if self.browser_loading_source() || self.head_source_job.is_some() {
                             "ソースを読み込み中…".into()
                         } else if matches!(self.overlay, Overlay::SymbolPicker(_)) {
-                            "↑↓ 行 / ←→ 名前 / Enter 定義 / R 使用箇所 / Esc 戻る".into()
+                            "j/k・↑↓ 行 / h/l・←→ 名前 / Enter 定義 / R 使用箇所 / Esc 戻る".into()
                         } else {
                             format!(
                                 "{}   検索={} 横位置={}",

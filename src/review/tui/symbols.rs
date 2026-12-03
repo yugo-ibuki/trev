@@ -242,13 +242,15 @@ impl App {
                     .map_or(Overlay::None, |source| Overlay::Source(*source));
                 return;
             }
-            KeyCode::Up | KeyCode::Down => {
-                let delta = if key.code == KeyCode::Up { -1 } else { 1 };
+            // 矢印に加えて、Vim と同じ j / k で行、h / l で名前を移る
+            KeyCode::Up | KeyCode::Down | KeyCode::Char('k' | 'j') => {
+                let up = matches!(key.code, KeyCode::Up | KeyCode::Char('k'));
+                let delta = if up { -1 } else { 1 };
                 picker.selected = shifted(picker.selected, delta, picker.lines.len());
                 picker.token = 0;
             }
-            KeyCode::Left => picker.token = picker.token.saturating_sub(1),
-            KeyCode::Right => {
+            KeyCode::Left | KeyCode::Char('h') => picker.token = picker.token.saturating_sub(1),
+            KeyCode::Right | KeyCode::Char('l') => {
                 let count = picker
                     .lines
                     .get(picker.selected)
@@ -384,7 +386,7 @@ impl App {
             .unwrap_or("この行に選べる名前はありません");
         frame.render_widget(
             Paragraph::new(format!(
-                "選択: {name}\n↑↓:行 ←→:名前 Enter/d:定義 Shift+R:使用箇所 Esc:戻る"
+                "選択: {name}\nj/k・↑↓:行 h/l・←→:名前 Enter/d:定義 Shift+R:使用箇所 Esc:戻る"
             ))
             .wrap(Wrap { trim: false }),
             regions[2],
@@ -916,6 +918,31 @@ mod tests {
         }));
         app.overlay = Overlay::Help(0);
         assert!(!click(&mut app, 4, 1, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn picker_moves_with_vim_keys_like_the_arrows() {
+        let (_fixture, mut app) = super::super::tests::app();
+        let source = Source::new(
+            "commit".into(),
+            "a.ts".into(),
+            1,
+            "const one = two;\nconst three = four;".into(),
+        );
+        app.open_source_symbol_picker(source);
+        let mut names = Vec::new();
+        for code in ['l', 'j', 'l', 'h', 'k'] {
+            press(&mut app, KeyCode::Char(code));
+            let Overlay::SymbolPicker(picker) = &app.overlay else {
+                panic!()
+            };
+            names.push(picker.selected_name().map(str::to_owned));
+        }
+        let expected: Vec<Option<String>> = ["two", "three", "four", "three", "one"]
+            .iter()
+            .map(|name| Some((*name).to_owned()))
+            .collect();
+        assert_eq!(names, expected);
     }
 
     #[test]
