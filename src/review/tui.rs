@@ -1416,16 +1416,22 @@ impl App {
             let old = line.old_line.map_or(String::new(), |n| n.to_string());
             let new = line.new_line.map_or(String::new(), |n| n.to_string());
             let text = clean(&line.text);
+            // 追加・削除は行番号の横の印と背景色で示し、コードの文字は通常の色で読めるようにする。
+            let text_color = if line.kind == LineKind::Header {
+                color
+            } else {
+                Color::Gray
+            };
             let style = if line.kind != LineKind::Header
                 && !self.query.is_empty()
                 && text.contains(&self.query)
             {
                 Style::default()
-                    .fg(color)
+                    .fg(text_color)
                     .bg(Color::DarkGray)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(color)
+                Style::default().fg(text_color)
             };
             gutters.push(Line::styled(
                 format!("{old:>digits$} {new:>digits$} {sign} "),

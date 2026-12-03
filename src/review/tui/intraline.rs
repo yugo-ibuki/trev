@@ -9,13 +9,13 @@ use ratatui::{
 use crate::review::git::{DiffLine, LineKind};
 
 /// 削除行の背景
-pub(super) const REMOVED_LINE: Color = Color::Rgb(58, 30, 32);
-/// 追加行の背景
-pub(super) const ADDED_LINE: Color = Color::Rgb(26, 50, 32);
+pub(super) const REMOVED_LINE: Color = Color::Rgb(46, 27, 30);
+/// 追加行の背景。文字が読みやすいように、ごく薄い色にする
+pub(super) const ADDED_LINE: Color = Color::Rgb(23, 38, 29);
 /// 削除行の中で変わった文字の背景
-const REMOVED_CHANGE: Color = Color::Rgb(125, 45, 52);
+const REMOVED_CHANGE: Color = Color::Rgb(100, 40, 47);
 /// 追加行の中で変わった文字の背景
-const ADDED_CHANGE: Color = Color::Rgb(38, 105, 55);
+const ADDED_CHANGE: Color = Color::Rgb(38, 82, 52);
 
 /// 比べる単位の数の上限（多すぎる行は比べない）
 const MAX_CELLS: usize = 250_000;
