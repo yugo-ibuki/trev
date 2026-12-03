@@ -27,6 +27,9 @@ fn extension(path: &str) -> Option<&'static str> {
         "dart" => Some("dart"),
         "rs" => Some("rs"),
         "py" | "pyw" | "pyi" => Some("py"),
+        "go" => Some("go"),
+        "json" => Some("json"),
+        "md" | "markdown" => Some("md"),
         _ => None,
     }
 }
@@ -69,7 +72,7 @@ fn theme() -> &'static Theme {
                 3,
             ),
             (
-                "entity.name.type, support.type, support.class, entity.name.class, entity.name.struct, entity.name.enum, entity.name.trait",
+                "entity.name.type, support.type, support.class, entity.name.class, entity.name.struct, entity.name.enum, entity.name.trait, storage.type.go",
                 4,
             ),
             (
@@ -82,6 +85,17 @@ fn theme() -> &'static Theme {
                 "variable.language, support.macro, entity.name.macro, meta.annotation, meta.attribute, entity.other.attribute-name, storage.type.annotation",
                 8,
             ),
+            // JSON: 値の文字列と見分けられるよう、キーは別の色にする
+            ("meta.mapping.key string", 8),
+            // Markdown
+            ("markup.heading", 5),
+            ("markup.bold", 3),
+            ("markup.italic", 1),
+            ("markup.raw.inline", 2),
+            ("punctuation.definition.raw, markup.quote", 6),
+            ("meta.link.inline.description, meta.link.reference.description", 7),
+            ("markup.underline.link", 6),
+            ("punctuation.definition.list_item, markup.list.numbered.bullet", 8),
         ]
         .into_iter()
         .map(|(scope, id)| ThemeItem {
@@ -263,6 +277,37 @@ mod tests {
             }
             assert!(result[0].iter().all(|span| span.style.bg.is_none()));
         }
+    }
+
+    #[test]
+    fn json_markdown_and_go_get_their_own_colors() {
+        let json = source("a.json", "{\"name\": \"猫\", \"count\": 12}").unwrap();
+        let mut json_colors = Vec::new();
+        for span in &json[0] {
+            json_colors.push((span.content.to_string(), span.style.fg));
+        }
+        assert!(json_colors.contains(&("name".into(), Some(SPECIAL))));
+        assert!(json_colors.contains(&("猫".into(), Some(STRING))));
+        assert!(json_colors.contains(&("12".into(), Some(CONSTANT))));
+
+        let markdown = source("a.md", "# 見出し\n- **太字** と `code`\n").unwrap();
+        assert!(markdown[0].iter().all(|span| span.style.fg == Some(FUNCTION)));
+        assert!(markdown[1]
+            .iter()
+            .any(|span| span.content == "太字" && span.style.fg == Some(CONSTANT)));
+        assert!(markdown[1]
+            .iter()
+            .any(|span| span.content == "code" && span.style.fg == Some(STRING)));
+
+        let go = source("a.go", "func (i *Item) Show() error {").unwrap();
+        let mut go_colors = Vec::new();
+        for span in &go[0] {
+            go_colors.push((span.content.to_string(), span.style.fg));
+        }
+        assert!(go_colors.contains(&("func".into(), Some(KEYWORD))));
+        assert!(go_colors.contains(&("Item".into(), Some(TYPE))));
+        assert!(go_colors.contains(&("Show".into(), Some(FUNCTION))));
+        assert!(go_colors.contains(&("error".into(), Some(TYPE))));
     }
 
     #[test]
