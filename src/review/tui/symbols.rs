@@ -1,6 +1,6 @@
 //! 名前検索は既存の検索結果・ソース描画を使い、戻る場所を保持する。
 use super::*;
-use crate::review::{all_files::ContentResults, symbols};
+use crate::review::{all_files::{ContentHit, ContentResults}, symbols};
 
 pub(super) struct Symbols {
     commit: String,
@@ -12,6 +12,8 @@ pub(super) struct Symbols {
     selected: usize,
     submitted: Option<(SymbolMode, String)>,
     results: Option<ContentResults>,
+    other_hits: Vec<ContentHit>,
+    showing_tests: bool,
     job: Option<(SymbolMode, String, Job<ContentResults>)>,
     source_job: Option<(String, u32, Job<String>)>,
     origin: Option<Box<Source>>,
@@ -115,6 +117,8 @@ impl Symbols {
             selected: 0,
             submitted: None,
             results: None,
+            other_hits: Vec::new(),
+            showing_tests: false,
             job: None,
             source_job: None,
             error: None,
@@ -131,6 +135,8 @@ impl Symbols {
         self.selected = 0;
         self.submitted = None;
         self.results = None;
+        self.other_hits.clear();
+        self.showing_tests = false;
         self.source_job = None;
         self.error = None;
     }
@@ -513,7 +519,12 @@ impl App {
                 && search.mode == mode
             {
                 match result {
-                    Ok(results) => {
+                    Ok(mut results) => {
+                        if mode == SymbolMode::Usages {
+                            (results.hits, search.other_hits) = results.hits.into_iter()
+                                .partition(|hit| !file_kind::is_test_file(&hit.path));
+                            search.showing_tests = false;
+                        }
                         search.results = Some(results);
                         self.follow_jump(&mut search);
                     }
@@ -568,6 +579,14 @@ impl App {
             }
             KeyCode::Char('j') if !search.editing && key.modifiers == KeyModifiers::NONE => {
                 search.selected = shifted(search.selected, 1, search.count());
+            }
+            KeyCode::Char('t') if !search.editing && search.mode == SymbolMode::Usages => {
+                if let Some(results) = &mut search.results {
+                    std::mem::swap(&mut results.hits, &mut search.other_hits);
+                    search.showing_tests = !search.showing_tests;
+                    search.selected = 0;
+                    search.source_job = None;
+                }
             }
             KeyCode::Char('/') if !search.editing => search.editing = true,
             KeyCode::PageUp => search.selected = search.selected.saturating_sub(self.page_height),
@@ -647,7 +666,7 @@ impl App {
             self.submit_symbols(search);
             return;
         }
-        let single = results.hits.len() == 1;
+        let single = results.hits.len() == 1 && search.other_hits.is_empty();
         search.jump_from = None;
         if single {
             search.selected = 0;
@@ -709,7 +728,11 @@ impl App {
                 "Enterで検索、/で検索語を編集できます".into()
             })
         } else if search.count() == 0 {
-            Some("一致する候補はありません".into())
+            Some(if !search.other_hits.is_empty() && !search.showing_tests {
+                "処理ファイルに使用箇所はありません。t でテストを表示できます".into()
+            } else {
+                "一致する候補はありません".into()
+            })
         } else {
             None
         };
@@ -749,14 +772,15 @@ impl App {
         } else {
             "開く"
         };
-        self.draw_click_buttons(
-            frame,
-            regions[3],
-            &[
-                (action, MouseAction::Key(KeyCode::Enter)),
-                ("戻る", MouseAction::Key(KeyCode::Esc)),
-            ],
-        );
+        let mut buttons = vec![(action, MouseAction::Key(KeyCode::Enter))];
+        let group_label;
+        if search.mode == SymbolMode::Usages && search.results.is_some() && !search.editing {
+            let (active, other) = if search.showing_tests { ("テスト", "処理") } else { ("処理", "テスト") };
+            group_label = format!("{active} {}件 表示中 / t:{other} {}件", search.count(), search.other_hits.len());
+            buttons.push((&group_label, MouseAction::Key(KeyCode::Char('t'))));
+        }
+        buttons.push(("戻る", MouseAction::Key(KeyCode::Esc)));
+        self.draw_click_buttons(frame, regions[3], &buttons);
         let limit = if search
             .results
             .as_ref()
@@ -1623,6 +1647,26 @@ mod tests {
         deliver(&mut app, vec![hit("other.rs", 5)]);
         assert!(matches!(&app.overlay, Overlay::Symbols(s)
             if s.source_job.as_ref().is_some_and(|(path, line, _)| path == "other.rs" && *line == 5)));
+    }
+
+    #[test]
+    fn usage_results_start_with_production_and_switch_to_tests() {
+        let (_fixture, mut app) = super::super::tests::app();
+        app.search_symbol("HEAD".into(), "lib.rs".into(), "run".into(), SymbolMode::Usages, None);
+        let Overlay::Symbols(search) = &mut app.overlay else { panic!() };
+        let (tx, rx) = mpsc::channel();
+        search.job = Some((search.mode, search.query.clone(), rx));
+        let hits = ["tests/cli.rs", "src/main.rs"].into_iter().map(|path| ContentHit {
+            path: path.into(), line: 1, text: "run()".into(),
+        }).collect();
+        tx.send(Ok(ContentResults { hits, truncated: false })).unwrap();
+        assert!(app.poll_symbols());
+        for expected in ["src/main.rs", "tests/cli.rs", "src/main.rs"] {
+            let Overlay::Symbols(search) = &app.overlay else { panic!() };
+            assert_eq!(search.count(), 1);
+            assert_eq!(search.results.as_ref().unwrap().hits[0].path, expected);
+            press(&mut app, KeyCode::Char('t'));
+        }
     }
 
     #[test]

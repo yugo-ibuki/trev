@@ -75,6 +75,10 @@ fn is_camel_test(path: &str) -> bool {
     stem.len() > 4 && (stem.ends_with("Test") || stem.ends_with("Tests"))
 }
 
+pub(super) fn is_test_file(path: &str) -> bool {
+    kind(path) == FileKind::Test
+}
+
 /// ファイル名に付ける色。コードは青、テストは緑、ドキュメントは黄。それ以外は付けない。
 pub(super) fn file_name_style(path: &str) -> Style {
     let color = match kind(path) {
