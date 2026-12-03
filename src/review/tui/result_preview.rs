@@ -25,12 +25,25 @@ impl Target {
     }
 }
 
-type Lines = std::result::Result<Vec<String>, String>;
+type PreviewLines = Vec<Line<'static>>;
+type Lines = std::result::Result<PreviewLines, String>;
+
+fn preview_lines(path: &str, text: &str) -> PreviewLines {
+    let colors = highlight::source(path, text);
+    text.lines()
+        .enumerate()
+        .map(|(row, raw)| {
+            let text = clean(raw);
+            let spans = colors.as_ref().and_then(|lines| lines.get(row));
+            code_line(&text, spans, Style::default())
+        })
+        .collect()
+}
 
 #[derive(Default)]
 pub(super) struct Preview {
     cache: VecDeque<(BlobKey, Lines)>,
-    job: Option<(BlobKey, Job<Vec<String>>)>,
+    job: Option<(BlobKey, Job<PreviewLines>)>,
 }
 
 impl Preview {
@@ -82,7 +95,7 @@ impl App {
                 let _ = tx.send(
                     repository
                         .file_text(&worker_key.commit, &worker_key.path)
-                        .map(|text| text.lines().map(clean).collect())
+                        .map(|text| preview_lines(&worker_key.path, &text))
                         .map_err(|error| format!("{error:#}")),
                 );
             });
@@ -145,7 +158,7 @@ fn preview_regions(area: Rect, modal_height: u16) -> Option<(Rect, Rect)> {
     Some((regions[0], regions[1]))
 }
 
-fn excerpt(lines: &[String], line: u32, height: usize) -> Vec<Line<'static>> {
+fn excerpt(lines: &[Line<'static>], line: u32, height: usize) -> Vec<Line<'static>> {
     let selected = line.saturating_sub(1) as usize;
     let start = selected
         .saturating_sub(height / 2)
@@ -156,19 +169,15 @@ fn excerpt(lines: &[String], line: u32, height: usize) -> Vec<Line<'static>> {
         .skip(start)
         .take(height)
         .map(|(row, text)| {
-            Line::styled(
-                format!(
-                    "{} {:>5}  {}",
-                    if row == selected { "▶" } else { " " },
-                    row + 1,
-                    text
-                ),
-                if row == selected {
-                    selected_style()
-                } else {
-                    Style::default()
-                },
-            )
+            let (marker, style) = if row == selected {
+                ("▶", selected_style())
+            } else {
+                (" ", Style::default())
+            };
+            let mut line = text.clone();
+            let number = Span::styled(format!("{marker} {:>5}  ", row + 1), style);
+            line.spans.insert(0, number);
+            line
         })
         .collect()
 }
@@ -179,13 +188,26 @@ mod tests {
 
     #[test]
     fn excerpt_uses_real_numbers_and_current_line() {
-        let lines = (1..=12).map(|i| format!("code{i}")).collect::<Vec<_>>();
+        let lines = (1..=12)
+            .map(|i| Line::raw(format!("code{i}")))
+            .collect::<Vec<_>>();
         let rows = excerpt(&lines, 8, 5);
         assert_eq!(rows[0].to_string(), "      6  code6");
         assert_eq!(rows[2].to_string(), "▶     8  code8");
-        assert_eq!(rows[2].style, selected_style());
+        assert_eq!(rows[2].spans[0].style, selected_style());
         assert_eq!(excerpt(&lines, 1, 5)[0].to_string(), "▶     1  code1");
         assert_eq!(excerpt(&lines, 12, 5)[4].to_string(), "▶    12  code12");
+    }
+
+    #[test]
+    fn selected_code_keeps_its_syntax_colors() {
+        let lines = preview_lines("lib.rs", "fn main() {}");
+        let rows = excerpt(&lines, 1, 1);
+        assert_eq!(rows[0].spans[0].style, selected_style());
+        assert!(rows[0]
+            .spans
+            .iter()
+            .any(|s| s.content == "fn" && s.style.fg == Some(highlight::KEYWORD)));
     }
 
     #[test]
@@ -215,13 +237,15 @@ mod tests {
 
     #[test]
     fn excerpt_fills_tall_preview_and_keeps_selected_line_visible() {
-        let lines = (1..=40).map(|i| format!("code{i}")).collect::<Vec<_>>();
+        let lines = (1..=40)
+            .map(|i| Line::raw(format!("code{i}")))
+            .collect::<Vec<_>>();
         for selected in [1, 20, 40] {
             let rows = excerpt(&lines, selected, 18);
             assert_eq!(rows.len(), 18);
             assert!(rows.iter().any(|row| {
                 row.to_string() == format!("▶ {:>5}  code{}", selected, selected)
-                    && row.style == selected_style()
+                    && row.spans[0].style == selected_style()
             }));
         }
     }
@@ -348,7 +372,7 @@ mod tests {
         for i in 0..6 {
             let (tx, rx) = mpsc::channel();
             preview.job = Some((Target::new(&i.to_string(), "a.rs", 1).key, rx));
-            tx.send(Ok(vec![format!("code{i}")])).unwrap();
+            tx.send(Ok(vec![Line::raw(format!("code{i}"))])).unwrap();
             assert!(preview.poll());
         }
         assert_eq!(preview.cache.len(), 4);
@@ -362,7 +386,7 @@ mod tests {
                 .unwrap()
                 .as_ref()
                 .unwrap(),
-            &["code5"]
+            &[Line::raw("code5")]
         );
     }
 }
