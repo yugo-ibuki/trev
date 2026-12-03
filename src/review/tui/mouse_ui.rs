@@ -14,6 +14,7 @@ pub(super) enum MouseAction {
     Minimap(usize),
     /// 折りたたみの案内の行
     OpenFold(usize),
+    Quit,
     History,
     SelectRow(usize),
     SelectTab(usize),
@@ -148,6 +149,7 @@ impl App {
             MouseAction::Worktree => self.toggle_worktree(),
             MouseAction::Minimap(line) => self.jump_from_minimap(line),
             MouseAction::OpenFold(row) => self.open_fold_row(row),
+            MouseAction::Quit => self.exit_requested = true,
             MouseAction::Compare => {
                 self.main_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
             }

@@ -192,6 +192,8 @@ enum Overlay {
     None,
     Help(u16),
     Search(String),
+    /// Vim と同じ `:` のコマンド入力（`:q` で終了）
+    Command(String),
     Branches(Picker),
     References { tab: usize, selected: usize },
     Source(Source),
@@ -774,6 +776,28 @@ impl App {
                 }
                 self.overlay = Overlay::Search(input);
             }
+            Overlay::Command(mut input) => {
+                match key.code {
+                    KeyCode::Esc => return false,
+                    KeyCode::Backspace if input.is_empty() => return false,
+                    KeyCode::Backspace => {
+                        input.pop();
+                    }
+                    KeyCode::Enter => {
+                        let command = input.trim();
+                        if matches!(command, "q" | "q!" | "qa" | "qa!" | "wq" | "x" | "quit") {
+                            return true;
+                        }
+                        if !command.is_empty() {
+                            self.error = Some(format!("不明なコマンドです: :{}", clean(command)));
+                        }
+                        return false;
+                    }
+                    KeyCode::Char(c) => input.push(c),
+                    _ => {}
+                }
+                self.overlay = Overlay::Command(input);
+            }
             Overlay::Branches(mut picker) => {
                 let count = matching_refs(&self.refs, &picker.query).len();
                 match key.code {
@@ -940,7 +964,8 @@ impl App {
             KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.open_all_files()
             }
-            KeyCode::Char('q') => return true,
+            // q は w などの近くにあり誤って押しやすいので、終了には使わない。Vim と同じく :q で終了する
+            KeyCode::Char(':') => self.overlay = Overlay::Command(String::new()),
             KeyCode::Char('?') => self.overlay = Overlay::Help(0),
             KeyCode::Esc => self.focus = Focus::Files,
             KeyCode::Tab | KeyCode::BackTab => {
@@ -1223,7 +1248,7 @@ impl App {
                     ("前の一致", MouseAction::Key(KeyCode::Char('N'))),
                     ("次の一致", MouseAction::Key(KeyCode::Char('n'))),
                     ("ヘルプ", MouseAction::Key(KeyCode::Char('?'))),
-                    ("終了", MouseAction::Key(KeyCode::Char('q'))),
+                    ("終了", MouseAction::Quit),
                 ],
             );
         }
@@ -1254,6 +1279,21 @@ impl App {
                         ("検索", MouseAction::Key(KeyCode::Enter)),
                         ("戻る", MouseAction::Key(KeyCode::Esc)),
                     ],
+                );
+            }
+            Overlay::Command(input) => {
+                // Vim と同じく、画面の最下行に入力欄を出す
+                let screen = frame.area();
+                let line = Rect::new(screen.x, screen.bottom().saturating_sub(1), screen.width, 1);
+                frame.render_widget(Clear, line);
+                draw_search_input(
+                    frame,
+                    line,
+                    ":",
+                    input,
+                    Some(SearchCaret::default()),
+                    "  Enter:実行（:q で終了） Esc:取り消し",
+                    Style::default(),
                 );
             }
             Overlay::Branches(picker) => self.draw_picker(frame, picker),
@@ -2124,6 +2164,26 @@ mod tests {
         press(&mut app, KeyCode::Tab);
         assert!(app.focus == Focus::Diff);
         assert_eq!((app.selected, app.diff_offset, app.horizontal), (1, 2, 8));
+    }
+
+    #[test]
+    fn q_does_not_quit_but_vim_style_colon_q_does() {
+        let (_fixture, mut app) = app();
+        for focus in [Focus::Files, Focus::Diff] {
+            app.focus = focus;
+            assert!(!press(&mut app, KeyCode::Char('q')));
+        }
+        press(&mut app, KeyCode::Char(':'));
+        press(&mut app, KeyCode::Char('z'));
+        assert!(!press(&mut app, KeyCode::Enter));
+        assert!(app.error.as_deref().is_some_and(|error| error.contains(":z")));
+        press(&mut app, KeyCode::Char(':'));
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.overlay, Overlay::None));
+        press(&mut app, KeyCode::Char(':'));
+        press(&mut app, KeyCode::Char('q'));
+        assert!(press(&mut app, KeyCode::Enter));
     }
 
     #[test]
