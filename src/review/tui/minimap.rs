@@ -14,6 +14,45 @@ fn row_lines(row: usize, height: usize, total: usize) -> std::ops::Range<usize> 
     start..end
 }
 
+/// 変更区間とその間の空白に最低 1 行ずつ確保し、残りを区間の長さに応じて配る。
+fn map_ranges(lines: &[DiffLine], height: usize) -> Vec<std::ops::Range<usize>> {
+    let total = lines.len();
+    let rows = height.min(total);
+    let uniform = || (0..rows).map(|row| row_lines(row, rows, total)).collect();
+    if rows == total || rows == 0 {
+        return uniform();
+    }
+
+    let changed = |line: &DiffLine| matches!(line.kind, LineKind::Added | LineKind::Removed);
+    let runs = lines.chunk_by(|a, b| changed(a) == changed(b));
+    let mut lengths = Vec::new();
+    for run in runs {
+        if lengths.len() == rows {
+            return uniform();
+        }
+        lengths.push(run.len());
+    }
+
+    let extra_rows = rows - lengths.len();
+    let extra_lines = total - lengths.len();
+    let mut ranges = Vec::with_capacity(rows);
+    let mut start = 0;
+    let mut cumulative = 0;
+    let mut allocated = 0;
+    for length in lengths {
+        cumulative += length - 1;
+        let next = cumulative * extra_rows / extra_lines;
+        let count = 1 + next - allocated;
+        for row in 0..count {
+            let range = row_lines(row, count, length);
+            ranges.push(start + range.start..start + range.end);
+        }
+        allocated = next;
+        start += length;
+    }
+    ranges
+}
+
 /// コード表示とミニマップに分ける。狭いときは幅 0 のミニマップを返す。
 pub(super) fn split(area: Rect) -> (Rect, Rect) {
     if area.width < MIN_CODE_WIDTH + WIDTH {
@@ -34,10 +73,7 @@ impl App {
         }
         let visible_end = self.diff_offset.saturating_add(self.page_height);
         let clickable = matches!(self.overlay, Overlay::None);
-        // 画面より短いファイルは引き伸ばさず、1 行を 1 行として並べる
-        let rows = height.min(total);
-        for row in 0..rows {
-            let range = row_lines(row, rows, total);
+        for (row, range) in map_ranges(lines, height).into_iter().enumerate() {
             let mut added = false;
             let mut removed = false;
             for line in &lines[range.clone()] {
@@ -89,6 +125,38 @@ mod tests {
         }
         let expected: Vec<usize> = (0..10).collect();
         assert_eq!(covered, expected);
+    }
+
+    #[test]
+    fn separates_nearby_changes_when_they_fit() {
+        let mut lines = vec![
+            DiffLine {
+                kind: LineKind::Context,
+                text: String::new(),
+                old_line: None,
+                new_line: None,
+            };
+            1000
+        ];
+        for row in [797, 801, 817] {
+            lines[row].kind = LineKind::Added;
+        }
+        let ranges = map_ranges(&lines, 30);
+        assert_eq!(ranges.len(), 30);
+        let mut marks = Vec::new();
+        for (row, range) in ranges.iter().enumerate() {
+            if lines[range.clone()]
+                .iter()
+                .any(|line| line.kind == LineKind::Added)
+            {
+                assert_eq!(range.len(), 1);
+                marks.push(row);
+            }
+        }
+        assert_eq!(marks.len(), 3);
+        assert!(marks.windows(2).all(|pair| pair[1] > pair[0] + 1));
+        assert!(ranges.into_iter().flatten().eq(0..1000));
+        assert_eq!(map_ranges(&lines, 2), vec![0..500, 500..1000]);
     }
 
     #[test]
