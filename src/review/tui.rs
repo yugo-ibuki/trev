@@ -659,12 +659,7 @@ impl App {
     }
 
     fn inline_code(&self) -> bool {
-        let inline = |source: &Source| source.symbols.as_ref().is_none_or(|s| s.in_pane);
-        match &self.overlay {
-            Overlay::Source(source) => inline(source),
-            Overlay::SymbolPicker(picker) => picker.origin.as_deref().is_none_or(inline),
-            _ => false,
-        }
+        matches!(self.overlay, Overlay::Source(_) | Overlay::SymbolPicker(_))
     }
 
     fn key(&mut self, key: KeyEvent) -> bool {
@@ -954,10 +949,6 @@ impl App {
                         self.open_source_symbols(source, SymbolMode::Usages);
                         return false;
                     }
-                    KeyCode::Char('O') if source.symbols.is_some() => {
-                        source.symbols.as_mut().unwrap().in_pane = true;
-                        self.focus = Focus::Diff;
-                    }
                     KeyCode::Char('n' | 'N') if source.symbols.is_some() => {
                         self.step_symbol_result(source, key.code == KeyCode::Char('N'));
                         return false;
@@ -973,12 +964,11 @@ impl App {
                             }
                             self.focus = Focus::Files;
                         } else if let Some(mut search) = source.symbols.take() {
-                            if search.in_pane && key.code == KeyCode::Esc {
+                            if key.code == KeyCode::Esc {
                                 if let Some(origin) = search.origin.take() {
                                     self.overlay = Overlay::Source(*origin);
                                 }
                             } else {
-                                search.in_pane = false;
                                 self.overlay = Overlay::Symbols(search);
                             }
                         } else if let Some(search) = source.all_files.take() {
@@ -1967,12 +1957,7 @@ impl App {
     }
 
     fn draw_source(&self, frame: &mut Frame, source: &Source, pane: Rect) {
-        let popup_source = source.symbols.as_ref().is_some_and(|s| !s.in_pane);
-        let area = if popup_source {
-            popup(frame.area(), 98, 96)
-        } else {
-            pane
-        };
+        let area = pane;
         frame.render_widget(Clear, area);
         let query = source
             .symbols
@@ -2002,8 +1987,6 @@ impl App {
                     "全ファイルへ"
                 } else if source.from_diff {
                     "差分へ"
-                } else if popup_source {
-                    "名前検索へ"
                 } else if source.symbols.is_some() {
                     "ジャンプ元へ"
                 } else if source.all_files.is_some() || source.return_focus.is_some() {
@@ -2060,12 +2043,7 @@ impl App {
             .collect();
         self.record_code_viewport(inner, source.offset, source.horizontal, &lines, prefixes);
         frame.render_widget(Paragraph::new(lines).scroll((0, source.horizontal)), inner);
-        let buttons: &[_] = if popup_source {
-            &[
-                ("右ペインで開く(O)", MouseAction::Key(KeyCode::Char('O'))),
-                ("戻る", MouseAction::Key(KeyCode::Char('q'))),
-            ]
-        } else if source.symbols.is_some() {
+        let buttons: &[_] = if source.symbols.is_some() {
             &[("ジャンプ元へ戻る", MouseAction::Key(KeyCode::Esc))]
         } else {
             &[("戻る", MouseAction::Key(KeyCode::Char('q')))]

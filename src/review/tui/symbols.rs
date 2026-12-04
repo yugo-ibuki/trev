@@ -17,7 +17,6 @@ pub(super) struct Symbols {
     job: Option<(SymbolMode, String, Job<ContentResults>)>,
     source_job: Option<(String, u32, Job<String>)>,
     pub(super) origin: Option<Box<Source>>,
-    pub(super) in_pane: bool,
     error: Option<String>,
     /// Cmd+B で探したときの、押した場所（パスと行番号）。
     /// JetBrains と同じく、定義そのものの上なら使用箇所に切り替え、結果が 1 件ならそのまま開く
@@ -97,6 +96,7 @@ impl Symbols {
     }
 
     pub(super) fn select_row(&mut self, index: usize) {
+        self.editing = false;
         self.selected = index.min(self.count().saturating_sub(1));
     }
 
@@ -124,7 +124,6 @@ impl Symbols {
             source_job: None,
             error: None,
             jump_from: None,
-            in_pane: false,
         }
     }
 
@@ -134,7 +133,6 @@ impl Symbols {
 
     fn invalidate(&mut self) {
         self.jump_from = None;
-        self.in_pane = false;
         self.selected = 0;
         self.submitted = None;
         self.results = None;
@@ -548,15 +546,12 @@ impl App {
             match result {
                 Ok(text) => {
                     let mut source = Source::new(search.commit.clone(), path, line, text);
-                    if search.in_pane {
-                        self.focus = Focus::Diff;
-                    }
+                    self.focus = Focus::Diff;
                     source.symbols = Some(search);
                     self.overlay = Overlay::Source(source);
                     return true;
                 }
                 Err(error) => {
-                    search.in_pane = false;
                     search.error = Some(format!("ソースを開けません: {error}"));
                 }
             }
@@ -592,15 +587,10 @@ impl App {
             KeyCode::Char('t') if !search.editing && search.mode == SymbolMode::Usages => {
                 if let Some(results) = &mut search.results {
                     std::mem::swap(&mut results.hits, &mut search.other_hits);
-                    search.in_pane = false;
                     search.showing_tests = !search.showing_tests;
                     search.selected = 0;
                     search.source_job = None;
                 }
-            }
-            KeyCode::Char('O') if !search.editing && search.count() > 0 && search.source_job.is_none() => {
-                search.in_pane = true;
-                self.load_selected_result(&mut search);
             }
             KeyCode::Char('/') if !search.editing => search.editing = true,
             KeyCode::PageUp => search.selected = search.selected.saturating_sub(self.page_height),
@@ -787,9 +777,6 @@ impl App {
             "開く"
         };
         let mut buttons = vec![(action, MouseAction::Key(KeyCode::Enter))];
-        if !search.editing && search.count() > 0 {
-            buttons.push(("右ペインで開く(O)", MouseAction::Key(KeyCode::Char('O'))));
-        }
         let group_label;
         if search.mode == SymbolMode::Usages && search.results.is_some() && !search.editing {
             let (active, other) = if search.showing_tests { ("テスト", "処理") } else { ("処理", "テスト") };
@@ -836,7 +823,7 @@ mod tests {
     }
 
     #[test]
-    fn results_select_with_arrows_and_single_click_but_open_only_explicitly() {
+    fn arrows_preview_results_and_single_click_opens_the_selected_file() {
         use ratatui::backend::TestBackend;
         for mode in [SymbolMode::Definitions, SymbolMode::Usages] {
             let (_fixture, mut app) = super::super::tests::app();
@@ -875,13 +862,6 @@ mod tests {
                 .find_map(|(rect, action)| (*action == MouseAction::SelectRow(0)).then_some(*rect))
                 .unwrap();
             assert!(click(&mut app, rect.x, rect.y, KeyModifiers::NONE));
-            assert!(
-                matches!(&app.overlay, Overlay::Symbols(s) if s.selected == 0 && s.source_job.is_none())
-            );
-            let text = rendered(&mut app);
-            assert!(text.contains("周辺コードfirst.rs:3"));
-            assert!(!text.contains("周辺コードsecond.rs:8"));
-            press(&mut app, KeyCode::Enter);
             assert!(
                 matches!(&app.overlay, Overlay::Symbols(s) if s.source_job.as_ref().is_some_and(|(path, line, _)| path == "first.rs" && *line == 3))
             );
@@ -1285,7 +1265,7 @@ mod tests {
         press(&mut app, KeyCode::Char('R'));
         press(&mut app, KeyCode::Esc);
         assert!(matches!(&app.overlay, Overlay::Source(source) if source.path == "found.py"));
-        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('q'));
         let Overlay::Symbols(search) = &app.overlay else {
             panic!()
         };
@@ -1301,7 +1281,7 @@ mod tests {
     }
 
     #[test]
-    fn pinning_a_symbol_source_keeps_position_and_escape_restores_the_origin() {
+    fn symbol_source_is_inline_and_escape_restores_the_origin() {
         let (_fixture, mut app) = super::super::tests::app();
         let mut origin = Source::new("old".into(), "origin.rs".into(), 1, "origin".into());
         origin.horizontal = 2;
@@ -1309,8 +1289,6 @@ mod tests {
         let mut target = Source::new("old".into(), "target.rs".into(), 2, "one\ntwo".into());
         target.symbols = Some(Box::new(search));
         app.overlay = Overlay::Source(target);
-        assert!(!app.inline_code());
-        press(&mut app, KeyCode::Char('O'));
         assert!(app.inline_code());
         assert!(matches!(&app.overlay, Overlay::Source(s) if s.path == "target.rs" && s.commit == "old" && s.matched == 1));
         press(&mut app, KeyCode::Esc);
@@ -1628,7 +1606,7 @@ mod tests {
         source.symbols = Some(Box::new(search));
         app.overlay = Overlay::Source(source);
         assert!(rendered(&mut app).contains("[ファイル全体]found.rs検索語:needle[操作中]"));
-        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('q'));
         assert!(matches!(&app.overlay, Overlay::Symbols(search) if search.query == "needle"));
     }
 

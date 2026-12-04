@@ -197,10 +197,7 @@ impl App {
                 return;
             }
             Overlay::AllFiles(search) => search.select_row(index),
-            Overlay::Symbols(search) => {
-                search.select_row(index);
-                return;
-            }
+            Overlay::Symbols(search) => search.select_row(index),
             Overlay::Branches(picker) => picker.selected = index,
             Overlay::References { selected, .. } => {
                 *selected = index;
