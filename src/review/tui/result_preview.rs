@@ -105,6 +105,55 @@ impl App {
         changed
     }
 
+    /// 現在の比較に対応する側のパス・行番号で照合する。構文色と選択行の目印は残す。
+    pub(super) fn paint_source_changes(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        commit: &str,
+        path: &str,
+        offset: usize,
+        rows: &mut [Line<'_>],
+    ) {
+        let head = commit == self.comparison.head_commit;
+        if !head && commit != self.comparison.merge_base {
+            return;
+        }
+        let Some(file) = self.comparison.files.iter().find(|f| {
+            if head {
+                f.new_path == path && f.status != 'D'
+            } else {
+                f.old_path == path && f.status != 'A'
+            }
+        }) else {
+            return;
+        };
+        let (kind, color) = if head {
+            (LineKind::Added, intraline::ADDED_LINE)
+        } else {
+            (LineKind::Removed, intraline::REMOVED_LINE)
+        };
+        let background = Style::default().bg(color);
+        for change in &file.lines {
+            if change.kind != kind {
+                continue;
+            }
+            let number = if head {
+                change.new_line
+            } else {
+                change.old_line
+            };
+            let Some(y) = number.and_then(|n| (n as usize).checked_sub(offset + 1)) else {
+                continue;
+            };
+            if let Some(row) = rows.get_mut(y) {
+                row.style = row.style.patch(background);
+                let band = Rect::new(area.x, area.y + y as u16, area.width, 1);
+                frame.buffer_mut().set_style(band, background);
+            }
+        }
+    }
+
     /// Leave room for the result list on short terminals; omit the panel until a result exists.
     pub(super) fn result_preview_area(
         &self,
@@ -131,10 +180,17 @@ impl App {
                 if lines.is_empty() || target.line == 0 || target.line as usize > lines.len() {
                     frame.render_widget(Paragraph::new("該当行のコードはありません"), inner);
                 } else {
-                    frame.render_widget(
-                        Paragraph::new(excerpt(lines, target.line, inner.height as usize)),
+                    let start = excerpt_start(lines.len(), target.line, inner.height as usize);
+                    let mut rows = excerpt(lines, target.line, inner.height as usize);
+                    self.paint_source_changes(
+                        frame,
                         inner,
+                        &target.key.commit,
+                        &target.key.path,
+                        start,
+                        &mut rows,
                     );
+                    frame.render_widget(Paragraph::new(rows), inner);
                 }
             }
             Some(Err(error)) => frame.render_widget(
@@ -158,11 +214,16 @@ fn preview_regions(area: Rect, modal_height: u16) -> Option<(Rect, Rect)> {
     Some((regions[0], regions[1]))
 }
 
+fn excerpt_start(len: usize, line: u32, height: usize) -> usize {
+    let selected = line.saturating_sub(1) as usize;
+    selected
+        .saturating_sub(height / 2)
+        .min(len.saturating_sub(height))
+}
+
 fn excerpt(lines: &[Line<'static>], line: u32, height: usize) -> Vec<Line<'static>> {
     let selected = line.saturating_sub(1) as usize;
-    let start = selected
-        .saturating_sub(height / 2)
-        .min(lines.len().saturating_sub(height));
+    let start = excerpt_start(lines.len(), line, height);
     lines
         .iter()
         .enumerate()
@@ -208,6 +269,35 @@ mod tests {
             .spans
             .iter()
             .any(|s| s.content == "fn" && s.style.fg == Some(highlight::KEYWORD)));
+    }
+
+    #[test]
+    fn changed_source_rows_use_the_snapshot_path_and_keep_syntax_and_gutter() {
+        use ratatui::backend::TestBackend;
+        let (_fixture, mut app) = super::super::tests::app();
+        app.comparison.files[0].old_path = "old.rs".into();
+        for (commit, path, expected) in [
+            ("headcommit", "a.rs", intraline::ADDED_LINE),
+            ("basecommit", "old.rs", intraline::REMOVED_LINE),
+            ("basecommit", "a.rs", Color::Reset),
+            ("unrelated", "a.rs", Color::Reset),
+        ] {
+            let mut rows = excerpt(&preview_lines("a.rs", "fn a() {}\n// context"), 1, 2);
+            let mut terminal = Terminal::new(TestBackend::new(40, 2)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    app.paint_source_changes(frame, area, commit, path, 11, &mut rows);
+                    frame.render_widget(Paragraph::new(rows.clone()), area);
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(9, 0)].fg, highlight::KEYWORD);
+            assert_eq!(buffer[(9, 0)].bg, expected);
+            assert_eq!(buffer[(39, 0)].bg, expected);
+            assert_eq!(buffer[(0, 0)].bg, selected_style().bg.unwrap());
+            assert_eq!(buffer[(39, 1)].bg, Color::Reset);
+        }
     }
 
     #[test]

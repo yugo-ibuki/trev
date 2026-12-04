@@ -2006,7 +2006,7 @@ impl App {
             Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(block.inner(area));
         let inner = regions[0];
         frame.render_widget(block, area);
-        let lines: Vec<Line> = source
+        let mut lines: Vec<Line> = source
             .lines
             .iter()
             .enumerate()
@@ -2035,6 +2035,9 @@ impl App {
                 line
             })
             .collect();
+        if source.symbols.is_some() {
+            self.paint_source_changes(frame, inner, &source.commit, &source.path, source.offset, &mut lines);
+        }
         let prefixes = source
             .lines
             .iter()
