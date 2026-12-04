@@ -128,7 +128,15 @@ use crate::review::symbols::SymbolMode;
 use all_files::AllFiles;
 use symbols::{SymbolPicker, Symbols};
 
+#[derive(Default)]
+struct SourceFind {
+    query: String,
+    hits: Vec<(usize, usize)>,
+    ordinal: usize,
+}
+
 struct Source {
+    find: Box<SourceFind>,
     commit: String,
     symbols: Option<Box<Symbols>>,
     all_files: Option<Box<AllFiles>>,
@@ -163,6 +171,7 @@ impl Source {
             None
         };
         Self {
+            find: Box::default(),
             commit,
             symbols: None,
             all_files: None,
@@ -178,6 +187,46 @@ impl Source {
             colors_job,
             cursor: cursor::CodeCursor::at_row(matched),
         }
+    }
+
+    fn find_text(&mut self, query: String) {
+        *self.find = SourceFind { query, ..Default::default() };
+        if !self.find.query.is_empty() {
+            for (row, line) in self.lines.iter().enumerate() {
+                if let Some(byte) = line.find(&self.find.query) {
+                    self.find.hits.push((row, byte));
+                }
+            }
+        }
+    }
+
+    fn visit_match(&mut self, backwards: bool, inclusive: bool, height: usize, width: usize) {
+        let hits = &self.find.hits;
+        if hits.is_empty() { return; }
+        let height = height.max(1);
+        let visible = self.offset..self.offset.saturating_add(height);
+        let start = self.cursor.position.map(|p| p.row)
+            .filter(|row| visible.contains(row)).unwrap_or(self.offset);
+        let index = if backwards {
+            hits.partition_point(|&(r, _)| r < start).checked_sub(1).unwrap_or(hits.len() - 1)
+        } else {
+            hits.partition_point(|&(r, _)| r < start || (!inclusive && r == start)) % hits.len()
+        };
+        let (row, byte) = hits[index];
+        self.find.ordinal = index + 1;
+        if !visible.contains(&row) {
+            self.offset = row.saturating_sub(height / 2).min(self.lines.len().saturating_sub(height));
+        }
+        let column = 8 + Span::raw(&self.lines[row][..byte]).width();
+        use ratatui::buffer::CellWidth;
+        let glyph_width = Span::raw(&self.lines[row][byte..]).styled_graphemes(Style::default())
+            .next().map_or(1, |g| usize::from(g.symbol.cell_width().max(1)));
+        let left = usize::from(self.horizontal);
+        if column < left || column + glyph_width > left + width {
+            self.horizontal = column.saturating_sub(width / 2).min(u16::MAX as usize) as u16;
+        }
+        self.cursor = cursor::CodeCursor::at_row(row);
+        self.cursor.position = Some(cursor::Position { row, byte });
     }
 
     fn code_view(&self) -> CodeView {
@@ -196,6 +245,7 @@ enum Overlay {
     None,
     Help(u16),
     Search(String),
+    SourceSearch(Box<Source>, String),
     /// Vim と同じ `:` のコマンド入力（`:q` で終了）
     Command(String),
     Branches(Picker),
@@ -803,6 +853,22 @@ impl App {
                 }
                 self.overlay = Overlay::Help(offset);
             }
+            Overlay::SourceSearch(mut source, mut input) => {
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Enter => {
+                        source.find_text(input);
+                        source.visit_match(false, true, self.page_height.saturating_sub(1), usize::from(self.mouse_panes[1].width.saturating_sub(2)));
+                        self.focus = Focus::Diff;
+                    }
+                    _ => {
+                        self.diff_query_caret.edit(&mut input, key, 4096);
+                        self.overlay = Overlay::SourceSearch(source, input);
+                        return false;
+                    }
+                }
+                self.overlay = Overlay::Source(*source);
+            }
             Overlay::Search(mut input) => {
                 match key.code {
                     KeyCode::Esc => return false,
@@ -811,6 +877,10 @@ impl App {
                         self.query = input;
                         if !self.query.is_empty() {
                             self.search(false, true);
+                            if self.search_position.is_some_and(|(_, total)| total > 0) {
+                                self.focus = Focus::Diff;
+                                if let Some(index) = self.current() { self.reveal_file(index); }
+                            }
                         }
                         return false;
                     }
@@ -942,6 +1012,16 @@ impl App {
                     KeyCode::Char('R') => {
                         self.open_source_symbols(source, SymbolMode::Usages);
                         return false;
+                    }
+                    KeyCode::Char('/') => {
+                        self.diff_query_caret = SearchCaret::default();
+                        let input = source.find.query.clone();
+                        self.overlay = Overlay::SourceSearch(Box::new(source), input);
+                        return false;
+                    }
+                    KeyCode::Char('n' | 'N') if !source.find.query.is_empty() => {
+                        let backwards = key.code == KeyCode::Char('N');
+                        source.visit_match(backwards, false, self.page_height.saturating_sub(1), usize::from(self.mouse_panes[1].width.saturating_sub(2)));
                     }
                     KeyCode::Char('n' | 'N') if source.symbols.is_some() => {
                         self.step_symbol_result(source, key.code == KeyCode::Char('N'));
@@ -1217,9 +1297,10 @@ impl App {
                     ("省略区間を開閉", "ze"), ("全体／差分", "a"), ("全差分／1ファイル", "D"),
                 ],
                 Overlay::Source(s) if s.symbols.is_some() => &[
-                    ("ジャンプ元に戻る", "Esc"), ("検索結果に戻る", "q"), ("次／前の結果", "n/N"),
+                    ("ジャンプ元に戻る", "Esc"), ("ファイル内検索", "/"), ("検索結果に戻る", "q"),
                 ],
-                Overlay::Source(s) if s.from_diff => &[("差分に戻る", "A"), ("定義を探す", "gd"), ("使用箇所を探す", "gr")],
+                Overlay::Source(s) if s.from_diff => &[("差分に戻る", "A"), ("ファイル内検索", "/"), ("定義を探す", "gd")],
+                Overlay::Source(_) => &[("ファイル内検索", "/")],
                 _ => &[],
             }
         };
@@ -1261,6 +1342,10 @@ impl App {
         self.draw_diff(frame, panes[1]);
         if sections[2].height >= 2 {
             let status = Rect::new(sections[2].x, sections[2].y + 1, sections[2].width, 1);
+            let source_find = match &self.overlay {
+                Overlay::Source(s) if !s.find.query.is_empty() => Some(&s.find),
+                _ => None,
+            };
             let (text, color) = self.error.as_ref().map_or_else(
                 || {
                     (
@@ -1268,6 +1353,10 @@ impl App {
                             "もう一度 Esc を押すとファイル一覧へ戻ります".into()
                         } else if self.browser_loading_source() || self.head_source_job.is_some() {
                             "ソースを読み込み中…".into()
+                        } else if let Some(find) = source_find {
+                            let total = find.hits.len();
+                            let count = if total == 0 { "0件".into() } else { format!("{}/{total}件", find.ordinal) };
+                            format!("検索「{}」 {count}  n:次 N:前", clean(&find.query))
                         } else if let (Overlay::None, Some((current, total))) = (&self.overlay, self.search_position) {
                             if total == 0 {
                                 format!("検索「{}」 0件", clean(&self.query))
@@ -1322,10 +1411,11 @@ impl App {
             Overlay::SymbolPicker(picker) => self.draw_symbol_picker(frame, picker, panes[1]),
             Overlay::Symbols(search) => self.draw_symbols(frame, search),
             Overlay::Help(offset) => self.draw_help(frame, *offset),
-            Overlay::Search(input) => {
+            Overlay::Search(input) | Overlay::SourceSearch(_, input) => {
+                let source_search = matches!(self.overlay, Overlay::SourceSearch(_, _));
                 let area = popup(frame.area(), 90, 30);
                 frame.render_widget(Clear, area);
-                let block = panel("差分内を文字列検索", true);
+                let block = panel(if source_search { "ファイル内を文字列検索" } else { "差分内を文字列検索" }, true);
                 let inner = block.inner(area);
                 frame.render_widget(block, area);
                 let regions =
@@ -1979,7 +2069,8 @@ impl App {
             .skip(source.offset)
             .take(inner.height as usize)
             .map(|(index, text)| {
-                let style = if !source.from_diff && index == source.matched {
+                let hit = !source.find.query.is_empty() && text.contains(&source.find.query);
+                let style = if hit || (!source.from_diff && index == source.matched) {
                     Style::default()
                         .bg(Color::DarkGray)
                         .add_modifier(Modifier::UNDERLINED)
@@ -2432,6 +2523,7 @@ mod tests {
         assert_eq!(app.diff_offset, 0);
         app.horizontal = 8;
         app.overlay = Overlay::Source(Source {
+            find: Box::default(),
             commit: "headcommit".into(),
             symbols: None,
             all_files: None,
@@ -2497,6 +2589,27 @@ mod tests {
     }
 
     #[test]
+    fn source_search_cancel_and_submit_do_not_add_a_back_step() {
+        let (_fixture, mut app) = app();
+        let source = Source::new("headcommit".into(), "file.rs".into(), 1, "first\n名前 hit\nnext hit".into());
+        app.overlay = Overlay::Source(source);
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(&app.overlay, Overlay::Source(s) if s.find.query.is_empty()));
+        press(&mut app, KeyCode::Char('/'));
+        for c in "hit".chars() { press(&mut app, KeyCode::Char(c)); }
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(&app.overlay, Overlay::Source(s) if s.cursor.position == Some(cursor::Position { row: 1, byte: "名前 ".len() }) && s.find.hits.len() == 2));
+        press(&mut app, KeyCode::Char('n'));
+        assert!(matches!(&app.overlay, Overlay::Source(s) if s.find.ordinal == 2));
+        press(&mut app, KeyCode::Char('N'));
+        assert!(matches!(&app.overlay, Overlay::Source(s) if s.find.ordinal == 1));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.overlay, Overlay::None));
+    }
+
+    #[test]
     fn slash_search_centers_an_offscreen_match() {
         let (_fixture, mut app) = app();
         let index = app.current().unwrap();
@@ -2506,12 +2619,14 @@ mod tests {
         line.text = "other".into();
         *lines = vec![line; 40];
         lines[20].text = "a needle".into();
+        app.focus = Focus::Files;
         app.page_height = 10;
         press(&mut app, KeyCode::Char('/'));
         for ch in "needle".chars() {
             press(&mut app, KeyCode::Char(ch));
         }
         press(&mut app, KeyCode::Enter);
+        assert!(app.focus == Focus::Diff);
         assert_eq!(app.diff_offset, 15);
         assert_eq!(app.cursor.position, Some(cursor::Position { row: 20, byte: 2 }));
     }
@@ -2579,6 +2694,7 @@ mod tests {
                         selected: 0,
                     },
                     Overlay::Source(Source {
+                        find: Box::default(),
                         commit: "headcommit".into(),
                         symbols: None,
                         all_files: None,
@@ -2732,6 +2848,7 @@ mod tests {
         app.diff_offset = 2;
         app.horizontal = 8;
         app.overlay = Overlay::Source(Source {
+            find: Box::default(),
             commit: "headcommit".into(),
             symbols: None,
             all_files: None,
