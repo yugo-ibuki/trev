@@ -501,6 +501,14 @@ impl App {
         }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if control {
+            if let KeyCode::Char(direction @ ('h' | 'l')) = key.code {
+                let edge = if direction == 'h' { '0' } else { '$' };
+                cursor.cancel_pending();
+                cursor.line_edge(&self.cursor_rows(), edge);
+                self.reveal_code_cursor(&cursor);
+                self.put_cursor(cursor);
+                return true;
+            }
             let steps = match key.code {
                 KeyCode::Char('j' | 'k') => 20,
                 KeyCode::Char('d' | 'u') => self.cursor_height().max(2) / 2,
@@ -1034,6 +1042,15 @@ mod tests {
         assert_eq!(source_position(&app).row, 26);
         chars(&mut app, "L");
         assert_eq!(source_position(&app).row, 29);
+    }
+
+    #[test]
+    fn control_h_and_l_jump_to_the_edges_of_the_current_line() {
+        let (_fixture, mut app) = source_app("  abc日本");
+        for (key, byte) in [('l', "  abc日".len()), ('h', 0)] {
+            app.key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL));
+            assert_eq!(source_position(&app), Position { row: 0, byte });
+        }
     }
 
     #[test]
