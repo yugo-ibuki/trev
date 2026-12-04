@@ -509,7 +509,7 @@ mod tests {
             .filter(|c| !c.is_whitespace())
             .collect();
         assert!(text.contains("[差分]"));
-        app.activate_mouse_control(MouseAction::ToggleFileBrowser);
+        press(&mut app, KeyCode::Char('f'));
         assert!(!app.file_browser.active);
         assert!(matches!(app.overlay, Overlay::None));
         press(&mut app, KeyCode::Char('f'));

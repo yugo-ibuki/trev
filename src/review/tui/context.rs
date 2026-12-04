@@ -890,7 +890,7 @@ mod tests {
 
         let (_fixture, mut app) = expanded();
         let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
-        let mut check = |app: &mut App, title: &str, button: Option<&str>| {
+        let mut check = |app: &mut App, title: &str, hint: Option<&str>| {
             let buffer = terminal.draw(|frame| app.draw(frame)).unwrap().buffer;
             let pane = app.mouse_panes[1];
             let row = |x, end, y| {
@@ -901,16 +901,17 @@ mod tests {
             };
             let actual = row(pane.x + 1, pane.right() - 1, pane.y);
             assert!(actual.starts_with(title), "{actual:?}");
-            if let Some(button) = button {
-                assert!(row(0, buffer.area.width, 2).contains(button));
+            if let Some(hint) = hint {
+                assert!(row(0, buffer.area.width, 2).contains(hint));
+                assert!((0..buffer.area.width).all(|x| app.mouse_control_at(x, 2).is_none()));
             }
         };
 
         app.focus = Focus::Files;
         app.expand_gap(0, false, true);
-        check(&mut app, "[差分]a.rs", Some("全体を表示"));
+        check(&mut app, "[差分]a.rs", Some("ブランチ差分／未コミット:w"));
         press(&mut app, KeyCode::Char('a'));
-        check(&mut app, "[全体＋差分]a.rs[操作中]", Some("差分に戻る"));
+        check(&mut app, "[全体＋差分]a.rs[操作中]", Some("差分を検索:/"));
         press(&mut app, KeyCode::Tab);
         check(&mut app, "[全体＋差分]a.rs旧行/新行", None);
         press(&mut app, KeyCode::Tab);
@@ -934,7 +935,7 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         check(&mut app, "[全体＋差分]a.rs[操作中]", None);
         press(&mut app, KeyCode::Char('a'));
-        check(&mut app, "[差分]a.rs[操作中]", Some("全体を表示"));
+        check(&mut app, "[差分]a.rs[操作中]", Some("定義／使用箇所:Cmd+B"));
     }
 
     #[test]

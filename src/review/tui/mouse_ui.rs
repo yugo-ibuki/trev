@@ -4,22 +4,16 @@ use super::*;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MouseAction {
     Key(KeyCode),
-    AllFiles,
-    ToggleFileBrowser,
     PathFilter,
     BrowserRow(usize),
-    Compare,
-    Worktree,
     /// ミニマップの行。値はその行が表す差分の先頭行
     Minimap(usize),
     /// 折りたたみの案内の行
     OpenFold(usize),
     Quit,
-    ToggleFlatFiles,
     PageRow(usize, usize),
     /// 検索中でも 1 回で操作ヘルプを閉じる
     CloseHelp,
-    History,
     SelectRow(usize),
     SelectTab(usize),
     MarkRow(usize),
@@ -140,8 +134,6 @@ impl App {
         }
         match action {
             MouseAction::Key(key) => self.mouse_key(key),
-            MouseAction::AllFiles => self.open_all_files(),
-            MouseAction::ToggleFileBrowser => self.toggle_file_browser(),
             MouseAction::PathFilter => self.start_path_filter(),
             MouseAction::BrowserRow(index) => {
                 if matches!(&self.overlay, Overlay::Source(source) if source.from_diff) {
@@ -149,8 +141,6 @@ impl App {
                 }
                 self.open_browser_row(index, Focus::Files);
             }
-            MouseAction::History => self.history.enabled = !self.history.enabled,
-            MouseAction::Worktree => self.toggle_worktree(),
             MouseAction::Minimap(line) => self.jump_from_minimap(line),
             MouseAction::OpenFold(row) => self.open_fold_row(row),
             MouseAction::Quit => self.exit_requested = true,
@@ -159,13 +149,9 @@ impl App {
                 self.focus = Focus::Diff;
                 self.cursor.position = Some(cursor::Position { row, byte: 0 });
             }
-            MouseAction::ToggleFlatFiles => self.toggle_flat_files(),
             MouseAction::CloseHelp => {
                 self.help_editing = false;
                 self.overlay = Overlay::None;
-            }
-            MouseAction::Compare => {
-                self.main_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
             }
             MouseAction::SelectRow(index) => self.activate_mouse_row(index),
             MouseAction::SelectTab(index) => self.activate_mouse_tab(index),

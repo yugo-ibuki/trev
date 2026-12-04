@@ -1204,75 +1204,43 @@ impl App {
                 ""
             }
         );
+        let hints: &[(&str, &str)] = if self.file_browser.editing {
+            &[("絞り込みを確定", "Enter"), ("入力を消去", "Ctrl+U")]
+        } else {
+            match &self.overlay {
+                Overlay::None if self.focus == Focus::Files && self.file_browser.active => &[
+                    ("操作一覧", "?"), ("変更ファイルに戻る", "f"), ("パスで絞る", "p"), ("ファイル検索", "Ctrl+P"),
+                ],
+                Overlay::None if self.focus == Focus::Files => &[
+                    ("操作一覧", "?"), ("ブランチ差分／未コミット", "w"), ("全差分／1ファイル", "D"),
+                    ("パスで絞る", "p"), ("全ファイル", "f"), ("ツリー／一覧", "t"),
+                ],
+                Overlay::None => &[
+                    ("操作一覧", "?"), ("差分を検索", "/"), ("定義／使用箇所", "Cmd+B"),
+                    ("省略区間を開閉", "ze"), ("全体／差分", "a"), ("全差分／1ファイル", "D"),
+                ],
+                Overlay::Source(s) if s.symbols.is_some() => &[
+                    ("ジャンプ元に戻る", "Esc"), ("検索結果に戻る", "q"), ("次／前の結果", "n/N"),
+                ],
+                Overlay::Source(s) if s.from_diff => &[("差分に戻る", "A"), ("定義を探す", "gd"), ("使用箇所を探す", "gr")],
+                _ => &[],
+            }
+        };
+        let mut guide = Line::default();
+        for &(action, key) in hints {
+            let label = Span::raw(format!("{action}: "));
+            let binding = Span::styled(key, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD));
+            let spacing = if guide.spans.is_empty() { "" } else { "   " };
+            if guide.width() + spacing.len() + label.width() + binding.width() > usize::from(area.width) {
+                break;
+            }
+            guide.spans.extend([Span::raw(spacing), label, binding]);
+        }
         frame.render_widget(
-            Paragraph::new(vec![comparison_line, Line::raw(progress)])
+            Paragraph::new(vec![comparison_line, Line::raw(progress), guide])
                 .style(Style::default().fg(Color::Cyan)),
             sections[0],
         );
-        let head_source_open = matches!(&self.overlay, Overlay::Source(source) if source.from_diff);
-        if matches!(self.overlay, Overlay::None) || self.browser_source() || head_source_open {
-            let controls = Rect::new(sections[0].x, sections[0].y + 2, sections[0].width, 1)
-                .intersection(sections[0]);
-            let next_mode = if self.file_browser.active {
-                "差分のみ"
-            } else {
-                "全ファイル"
-            };
-            let mut buttons = if head_source_open {
-                vec![("差分に戻る", MouseAction::Key(KeyCode::Char('A')))]
-            } else {
-                let mut buttons = vec![
-                    (next_mode, MouseAction::ToggleFileBrowser),
-                    ("パス絞り込み", MouseAction::PathFilter),
-                ];
-                if !self.file_browser.active {
-                    let layout = if self.flat_files {
-                        "ツリー表示"
-                    } else {
-                        "一覧表示"
-                    };
-                    buttons.insert(0, (if self.combined_diff { "1ファイル表示" } else { "全差分を表示" }, MouseAction::Key(KeyCode::Char('D'))));
-                    buttons.push((layout, MouseAction::ToggleFlatFiles));
-                }
-                buttons
-            };
-            if matches!(self.overlay, Overlay::None) {
-                if let Some(expanded) = self.current().and_then(|i| self.expanded_file(i)) {
-                    let label = if expanded.is_full() {
-                        "差分に戻る"
-                    } else {
-                        "全体を表示"
-                    };
-                    buttons.push((label, MouseAction::Key(KeyCode::Char('a'))));
-                }
-                if self.current().is_some_and(|i| self.comparison.files[i].status != 'D') {
-                    buttons.push(("ソースのみ", MouseAction::Key(KeyCode::Char('A'))));
-                }
-                buttons.extend([
-                    ("比較", MouseAction::Compare),
-                    (
-                        if self.comparison.worktree {
-                            "未コミット:ON"
-                        } else {
-                            "未コミット:OFF"
-                        },
-                        MouseAction::Worktree,
-                    ),
-                    ("参照", MouseAction::Key(KeyCode::Char('r'))),
-                    ("差分検索", MouseAction::Key(KeyCode::Char('/'))),
-                    (
-                        if self.history.enabled {
-                            "行の履歴:ON"
-                        } else {
-                            "行の履歴:OFF"
-                        },
-                        MouseAction::History,
-                    ),
-                ]);
-            }
-            buttons.push(("ファイル検索", MouseAction::AllFiles));
-            self.draw_click_buttons(frame, controls, &buttons);
-        }
         let panes = if area.width < 72 {
             Layout::default()
                 .direction(Direction::Vertical)

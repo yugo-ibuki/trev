@@ -1141,14 +1141,14 @@ mod tests {
     }
 
     #[test]
-    fn mouse_controls_and_control_p_do_not_become_vim_motions() {
+    fn compare_and_control_p_do_not_become_vim_motions() {
         let (_fixture, mut app) = super::super::tests::app();
         app.focus = Focus::Diff;
-        app.activate_mouse_control(MouseAction::Compare);
+        super::super::tests::press(&mut app, KeyCode::Char('C'));
         assert!(matches!(app.overlay, Overlay::Branches(_)));
         app.overlay = Overlay::None;
         app.focus = Focus::Diff;
-        app.activate_mouse_control(MouseAction::AllFiles);
+        app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
         assert!(matches!(app.overlay, Overlay::AllFiles(_)));
         let (_fixture, mut app) = source_app("one two");
         app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
