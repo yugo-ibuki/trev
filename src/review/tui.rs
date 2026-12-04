@@ -615,14 +615,6 @@ impl App {
             return;
         }
         let files = if self.combined() { self.visible() } else { vec![index] };
-        let mut matches = Vec::new();
-        for file in files {
-            for (row, line) in self.display_file(file).lines.iter().enumerate() {
-                if line.kind != LineKind::Header && clean(&line.text).contains(&self.query) {
-                    matches.push((file, row));
-                }
-            }
-        }
         let heading = usize::from(self.combined() && self.diff_offset == 0);
         let height = self.page_height.saturating_sub(heading).max(1);
         let visible = self.diff_offset..self.diff_offset.saturating_add(height);
@@ -630,26 +622,28 @@ impl App {
             .map(|p| p.row)
             .filter(|row| visible.contains(row))
             .unwrap_or(self.diff_offset);
-        let start = (index, start);
-        let found = if backwards {
-            matches
-                .iter()
-                .rev()
-                .find(|&&line| line < start)
-                .or_else(|| matches.last())
-        } else {
-            matches
-                .iter()
-                .find(|&&line| line > start || (include_current && line == start))
-                .or_else(|| matches.first())
-        };
-        if let Some(&(file, offset)) = found {
+        let current = files.iter().position(|&file| file == index).unwrap();
+        for step in 0..=files.len() {
+            let position = if backwards {
+                (current + files.len() - step) % files.len()
+            } else {
+                (current + step) % files.len()
+            };
+            let file = files[position];
+            let boundary = if step == 0 {
+                Some((start, include_current))
+            } else {
+                None
+            };
+            let Some((offset, expanded)) = self.find_context_match(file, backwards, boundary) else {
+                continue;
+            };
             if file != index {
                 self.select_page_file(file);
             }
             let lines = &self.display_file(file).lines;
             let text = clean(&lines[offset].text);
-            if file != index || !visible.contains(&offset) {
+            if expanded || file != index || !visible.contains(&offset) {
                 let last_page = lines.len().saturating_sub(height);
                 self.diff_offset = offset.saturating_sub(height / 2).min(last_page);
             }
@@ -659,9 +653,9 @@ impl App {
                 row: offset,
                 byte: text.find(&self.query).unwrap_or(0),
             });
-        } else {
-            self.error = Some(format!("「{}」は見つかりません", self.query));
+            return;
         }
+        self.error = Some(format!("「{}」は見つかりません", self.query));
     }
 
     fn inline_code(&self) -> bool {

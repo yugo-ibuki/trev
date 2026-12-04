@@ -202,6 +202,90 @@ impl Expanded {
 }
 
 impl App {
+    /// 表示行を順に調べ、省略区間では同じスナップショットの未表示行も調べる。
+    pub(super) fn find_context_match(
+        &mut self,
+        index: usize,
+        backwards: bool,
+        boundary: Option<(usize, bool)>,
+    ) -> Option<(usize, bool)> {
+        let original = &self.comparison.files[index];
+        let mut loaded = None;
+        if self.expanded_file(index).is_none() && original.status != 'D' {
+            if let Ok(text) = self.repository.file_text(&self.comparison.head_commit, &original.new_path) {
+                let mut e = Expanded::new(self.original_color_key(index), original.clone(), text);
+                if let Some(saved) = self.context_history.get(&e.key) {
+                    e.revealed.clone_from(&saved.revealed);
+                    e.folded.clone_from(&saved.folded);
+                    e.full = saved.full;
+                    e.rebuild();
+                }
+                loaded = Some(e);
+            }
+        }
+        let expanded = loaded.as_ref().or_else(|| self.expanded_file(index));
+        let file = expanded.map_or(original, |e| &e.file);
+        let boundary = boundary.map(|(row, inclusive)| {
+            let row = if loaded.is_some() {
+                original.lines.get(row).and_then(|line| file.lines.iter().position(|shown|
+                    shown.kind == line.kind && fold::fold_key(shown) == fold::fold_key(line)
+                )).unwrap_or(0)
+            } else { row };
+            (row, inclusive)
+        });
+        let mut found = None;
+        for i in 0..file.lines.len() {
+            let row = if backwards { file.lines.len() - 1 - i } else { i };
+            if let Some((start, inclusive)) = boundary {
+                if (backwards && row > start) || (!backwards && row < start) || (row == start && !inclusive) {
+                    continue;
+                }
+            }
+            let line = &file.lines[row];
+            if line.kind != LineKind::Header && clean(&line.text).contains(&self.query) {
+                found = Some((row, None));
+                break;
+            }
+            let Some(e) = expanded else { continue };
+            let Some(gap) = e.gaps.get(&row) else { continue };
+            let counts = e.revealed.get(&(gap.old, gap.new)).copied().unwrap_or_default();
+            let hidden = counts.0..gap.len - counts.1;
+            let matches = |offset: &usize| {
+                let n = gap.new as usize - 1 + offset;
+                e.source.get(n).is_some_and(|text| clean(text).contains(&self.query))
+            };
+            let offset = if backwards { hidden.rev().find(matches) } else { hidden.into_iter().find(matches) };
+            if let Some(offset) = offset {
+                found = Some((row, Some((*gap, offset))));
+                break;
+            }
+        }
+        let (row, hidden) = found?;
+        let installed = loaded.is_some();
+        if let Some(e) = loaded {
+            self.context_job = None;
+            self.context_attempt = Some(e.key.clone());
+            self.context_history.remove(&e.key);
+            if let Some(previous) = self.expanded.replace(e) {
+                self.context_history.insert(previous.key, OpenedContext {
+                    revealed: previous.revealed, folded: previous.folded, full: previous.full,
+                });
+            }
+        }
+        let Some((gap, offset)) = hidden else { return Some((row, installed)) };
+        let e = self.expanded.as_mut()?;
+        let counts = e.revealed.entry((gap.old, gap.new)).or_default();
+        if offset + 1 - counts.0 <= gap.len - offset - counts.1 {
+            counts.0 = (offset + 1).div_ceil(EXPAND_STEP).saturating_mul(EXPAND_STEP).min(gap.len - counts.1);
+        } else {
+            counts.1 = (gap.len - offset).div_ceil(EXPAND_STEP).saturating_mul(EXPAND_STEP).min(gap.len - counts.0);
+        }
+        e.rebuild();
+        let number = Some(gap.new + offset as u32);
+        let row = e.file.lines.iter().position(|line| line.new_line == number)?;
+        Some((row, true))
+    }
+
     pub(super) fn expanded_file(&self, index: usize) -> Option<&Expanded> {
         self.expanded
             .as_ref()
@@ -851,6 +935,50 @@ mod tests {
         check(&mut app, "[全体＋差分]a.rs[操作中]", None);
         press(&mut app, KeyCode::Char('a'));
         check(&mut app, "[差分]a.rs[操作中]", Some("全体を表示"));
+    }
+
+    #[test]
+    fn search_reveals_hidden_matches_in_both_directions() {
+        let (_fixture, mut app) = expanded();
+        let e = app.expanded.as_mut().unwrap();
+        e.source[7] = "first needle".into();
+        e.source[97] = "second needle".into();
+        app.query = "needle".into();
+        for (backwards, include_current, expected) in [
+            (false, true, 8), (false, false, 98), (true, false, 8), (true, false, 98),
+        ] {
+            app.search(backwards, include_current);
+            let p = app.cursor.position.unwrap();
+            let line = &app.display_file(0).lines[p.row];
+            assert_eq!(line.new_line, Some(expected));
+            assert!(line.text[p.byte..].starts_with("needle"));
+            assert!(!app.expanded_file(0).unwrap().is_full());
+        }
+    }
+
+    #[test]
+    fn combined_search_reveals_context_in_an_unopened_file() {
+        let (_fixture, mut app) = expanded();
+        let root = &app.repository.root;
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git").current_dir(root).args(args).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        let mut lines = vec!["unchanged"; 30];
+        lines[25] = "hidden in second file";
+        std::fs::write(root.join("b.rs"), lines.join("\n")).unwrap();
+        git(&["add", "b.rs"]);
+        git(&["-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "snapshot"]);
+        app.comparison.head_commit = git(&["rev-parse", "HEAD"]);
+        std::fs::write(root.join("b.rs"), "different working copy").unwrap();
+        app.combined_diff = true;
+        app.query = "hidden in second file".into();
+        app.search(false, true);
+        assert_eq!(app.current(), Some(1));
+        let row = app.cursor.position.unwrap().row;
+        assert_eq!(app.display_file(1).lines[row].new_line, Some(26));
     }
 
     #[test]
