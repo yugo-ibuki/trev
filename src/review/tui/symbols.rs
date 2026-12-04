@@ -16,7 +16,8 @@ pub(super) struct Symbols {
     showing_tests: bool,
     job: Option<(SymbolMode, String, Job<ContentResults>)>,
     source_job: Option<(String, u32, Job<String>)>,
-    origin: Option<Box<Source>>,
+    pub(super) origin: Option<Box<Source>>,
+    pub(super) in_pane: bool,
     error: Option<String>,
     /// Cmd+B で探したときの、押した場所（パスと行番号）。
     /// JetBrains と同じく、定義そのものの上なら使用箇所に切り替え、結果が 1 件ならそのまま開く
@@ -123,6 +124,7 @@ impl Symbols {
             source_job: None,
             error: None,
             jump_from: None,
+            in_pane: false,
         }
     }
 
@@ -132,6 +134,7 @@ impl Symbols {
 
     fn invalidate(&mut self) {
         self.jump_from = None;
+        self.in_pane = false;
         self.selected = 0;
         self.submitted = None;
         self.results = None;
@@ -545,11 +548,17 @@ impl App {
             match result {
                 Ok(text) => {
                     let mut source = Source::new(search.commit.clone(), path, line, text);
+                    if search.in_pane {
+                        self.focus = Focus::Diff;
+                    }
                     source.symbols = Some(search);
                     self.overlay = Overlay::Source(source);
                     return true;
                 }
-                Err(error) => search.error = Some(format!("ソースを開けません: {error}")),
+                Err(error) => {
+                    search.in_pane = false;
+                    search.error = Some(format!("ソースを開けません: {error}"));
+                }
             }
             changed = true;
         }
@@ -583,10 +592,15 @@ impl App {
             KeyCode::Char('t') if !search.editing && search.mode == SymbolMode::Usages => {
                 if let Some(results) = &mut search.results {
                     std::mem::swap(&mut results.hits, &mut search.other_hits);
+                    search.in_pane = false;
                     search.showing_tests = !search.showing_tests;
                     search.selected = 0;
                     search.source_job = None;
                 }
+            }
+            KeyCode::Char('O') if !search.editing && search.count() > 0 && search.source_job.is_none() => {
+                search.in_pane = true;
+                self.load_selected_result(&mut search);
             }
             KeyCode::Char('/') if !search.editing => search.editing = true,
             KeyCode::PageUp => search.selected = search.selected.saturating_sub(self.page_height),
@@ -773,6 +787,9 @@ impl App {
             "開く"
         };
         let mut buttons = vec![(action, MouseAction::Key(KeyCode::Enter))];
+        if !search.editing && search.count() > 0 {
+            buttons.push(("右ペインで開く(O)", MouseAction::Key(KeyCode::Char('O'))));
+        }
         let group_label;
         if search.mode == SymbolMode::Usages && search.results.is_some() && !search.editing {
             let (active, other) = if search.showing_tests { ("テスト", "処理") } else { ("処理", "テスト") };
@@ -1281,6 +1298,23 @@ mod tests {
         assert_eq!(source.path, "unmodified.py");
         assert_eq!(source.offset, 0);
         assert_eq!(source.horizontal, 8);
+    }
+
+    #[test]
+    fn pinning_a_symbol_source_keeps_position_and_escape_restores_the_origin() {
+        let (_fixture, mut app) = super::super::tests::app();
+        let mut origin = Source::new("old".into(), "origin.rs".into(), 1, "origin".into());
+        origin.horizontal = 2;
+        let search = Symbols::new("old".into(), "origin.rs".into(), SymbolMode::Definitions, Some(Box::new(origin)));
+        let mut target = Source::new("old".into(), "target.rs".into(), 2, "one\ntwo".into());
+        target.symbols = Some(Box::new(search));
+        app.overlay = Overlay::Source(target);
+        assert!(!app.inline_code());
+        press(&mut app, KeyCode::Char('O'));
+        assert!(app.inline_code());
+        assert!(matches!(&app.overlay, Overlay::Source(s) if s.path == "target.rs" && s.commit == "old" && s.matched == 1));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(&app.overlay, Overlay::Source(s) if s.path == "origin.rs" && s.horizontal == 2));
     }
 
     #[test]
