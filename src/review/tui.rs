@@ -236,6 +236,7 @@ struct App {
     cursor: cursor::CodeCursor,
     horizontal: u16,
     query: String,
+    search_position: Option<(usize, usize)>,
     overlay: Overlay,
     error: Option<String>,
     // Retain the clipboard owner while the TUI runs, including on Linux.
@@ -297,6 +298,7 @@ pub(super) fn run(
         cursor: Default::default(),
         horizontal: 0,
         query: String::new(),
+        search_position: None,
         overlay: Overlay::None,
         error: None,
         clipboard: None,
@@ -537,6 +539,7 @@ impl App {
     }
 
     fn reset_position(&mut self) {
+        self.search_position = None;
         self.diff_offset = 0;
         self.horizontal = 0;
         self.cursor = Default::default();
@@ -622,22 +625,9 @@ impl App {
             .map(|p| p.row)
             .filter(|row| visible.contains(row))
             .unwrap_or(self.diff_offset);
-        let current = files.iter().position(|&file| file == index).unwrap();
-        for step in 0..=files.len() {
-            let position = if backwards {
-                (current + files.len() - step) % files.len()
-            } else {
-                (current + step) % files.len()
-            };
-            let file = files[position];
-            let boundary = if step == 0 {
-                Some((start, include_current))
-            } else {
-                None
-            };
-            let Some((offset, expanded)) = self.find_context_match(file, backwards, boundary) else {
-                continue;
-            };
+        if let Some((file, offset, expanded, ordinal, total)) =
+            self.counted_match(&files, index, start, backwards, include_current)
+        {
             if file != index {
                 self.select_page_file(file);
             }
@@ -653,9 +643,11 @@ impl App {
                 row: offset,
                 byte: text.find(&self.query).unwrap_or(0),
             });
+            self.search_position = Some((ordinal, total));
             return;
         }
-        self.error = Some(format!("「{}」は見つかりません", self.query));
+        self.search_position = Some((0, 0));
+        self.error = Some(format!("「{}」の一致は0件です", self.query));
     }
 
     fn inline_code(&self) -> bool {
@@ -685,6 +677,7 @@ impl App {
             } else {
                 self.code_cursor_key(key);
                 self.query.clear();
+                self.search_position = None;
                 self.esc_armed = true;
             }
             return false;
@@ -814,6 +807,7 @@ impl App {
                 match key.code {
                     KeyCode::Esc => return false,
                     KeyCode::Enter => {
+                        self.search_position = None;
                         self.query = input;
                         if !self.query.is_empty() {
                             self.search(false, true);
@@ -1019,7 +1013,10 @@ impl App {
             KeyCode::Char('E') => self.expand_visible_gap(true),
             KeyCode::Char('a') => self.toggle_full_file(),
             KeyCode::Char('A') => self.open_head_source(),
-            KeyCode::Char('D') if !self.file_browser.active => self.combined_diff = !self.combined_diff,
+            KeyCode::Char('D') if !self.file_browser.active => {
+                self.combined_diff = !self.combined_diff;
+                self.search_position = None;
+            }
             KeyCode::Down | KeyCode::Up | KeyCode::PageDown | KeyCode::PageUp
                 if self.focus == Focus::Diff && self.combined() => {
                     let steps = if matches!(key.code, KeyCode::PageDown | KeyCode::PageUp) { self.page_height } else { 1 };
@@ -1271,6 +1268,12 @@ impl App {
                             "もう一度 Esc を押すとファイル一覧へ戻ります".into()
                         } else if self.browser_loading_source() || self.head_source_job.is_some() {
                             "ソースを読み込み中…".into()
+                        } else if let (Overlay::None, Some((current, total))) = (&self.overlay, self.search_position) {
+                            if total == 0 {
+                                format!("検索「{}」 0件", clean(&self.query))
+                            } else {
+                                format!("検索「{}」 {current}/{total}件   n:次  N:前", clean(&self.query))
+                            }
                         } else if matches!(self.overlay, Overlay::SymbolPicker(_)) {
                             "j/k・↑↓ 行 / h/l・←→ 名前 / Enter 定義 / R 使用箇所 / Esc 戻る".into()
                         } else {
@@ -2286,6 +2289,7 @@ mod tests {
             cursor: Default::default(),
             horizontal: 0,
             query: String::new(),
+            search_position: None,
             overlay: Overlay::None,
             error: None,
             clipboard: None,
@@ -2475,8 +2479,10 @@ mod tests {
             press(&mut app, KeyCode::Char(ch));
         }
         press(&mut app, KeyCode::Enter);
-        for (key, file, row) in [('N', 2, 2), ('n', 0, 0), ('n', 0, 2), ('n', 1, 0)] {
+        assert_eq!(app.search_position, Some((1, 6)));
+        for (key, file, row, ordinal) in [('N', 2, 2, 6), ('n', 0, 0, 1), ('n', 0, 2, 2), ('n', 1, 0, 3)] {
             press(&mut app, KeyCode::Char(key));
+            assert_eq!(app.search_position, Some((ordinal, 6)));
             assert_eq!(app.current(), Some(file));
             assert_eq!(app.cursor.position.unwrap().row, row);
         }
@@ -2484,6 +2490,10 @@ mod tests {
         press(&mut app, KeyCode::Char('N'));
         assert_eq!(app.current(), Some(1));
         assert_eq!(app.cursor.position.unwrap().row, 2);
+        assert_eq!(app.search_position, Some((2, 2)));
+        app.query = "no such line".into();
+        app.search(false, true);
+        assert_eq!(app.search_position, Some((0, 0)));
     }
 
     #[test]

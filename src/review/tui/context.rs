@@ -202,65 +202,77 @@ impl Expanded {
 }
 
 impl App {
-    /// 表示行を順に調べ、省略区間では同じスナップショットの未表示行も調べる。
-    pub(super) fn find_context_match(
-        &mut self,
-        index: usize,
-        backwards: bool,
-        boundary: Option<(usize, bool)>,
-    ) -> Option<(usize, bool)> {
+    fn load_search_context(&self, index: usize) -> Option<Expanded> {
         let original = &self.comparison.files[index];
-        let mut loaded = None;
-        if self.expanded_file(index).is_none() && original.status != 'D' {
-            if let Ok(text) = self.repository.file_text(&self.comparison.head_commit, &original.new_path) {
-                let mut e = Expanded::new(self.original_color_key(index), original.clone(), text);
-                if let Some(saved) = self.context_history.get(&e.key) {
-                    e.revealed.clone_from(&saved.revealed);
-                    e.folded.clone_from(&saved.folded);
-                    e.full = saved.full;
-                    e.rebuild();
-                }
-                loaded = Some(e);
-            }
+        if original.status == 'D' || self.expanded_file(index).is_some() {
+            return None;
         }
-        let expanded = loaded.as_ref().or_else(|| self.expanded_file(index));
-        let file = expanded.map_or(original, |e| &e.file);
-        let boundary = boundary.map(|(row, inclusive)| {
-            let row = if loaded.is_some() {
-                original.lines.get(row).and_then(|line| file.lines.iter().position(|shown|
+        let text = self.repository.file_text(&self.comparison.head_commit, &original.new_path).ok()?;
+        let mut e = Expanded::new(self.original_color_key(index), original.clone(), text);
+        if let Some(saved) = self.context_history.get(&e.key) {
+            e.revealed.clone_from(&saved.revealed);
+            e.folded.clone_from(&saved.folded);
+            e.full = saved.full;
+            e.rebuild();
+        }
+        Some(e)
+    }
+
+    /// 一致行を表示順に数え、カーソル位置を境に移動先を選ぶ。省略区間でも一致した行ごとに1件とする。
+    pub(super) fn counted_match(
+        &mut self, files: &[usize], current: usize, start: usize, backwards: bool, include_current: bool,
+    ) -> Option<(usize, usize, bool, usize, usize)> {
+        let mut total = 0;
+        let mut direct = None;
+        let mut wrap = None;
+        for &index in files {
+            let loaded = self.load_search_context(index);
+            let expanded = loaded.as_ref().or_else(|| self.expanded_file(index));
+            let original = &self.comparison.files[index];
+            let file = expanded.map_or(original, |e| &e.file);
+            let boundary = if index == current && loaded.is_some() {
+                original.lines.get(start).and_then(|line| file.lines.iter().position(|shown|
                     shown.kind == line.kind && fold::fold_key(shown) == fold::fold_key(line)
                 )).unwrap_or(0)
-            } else { row };
-            (row, inclusive)
-        });
-        let mut found = None;
-        for i in 0..file.lines.len() {
-            let row = if backwards { file.lines.len() - 1 - i } else { i };
-            if let Some((start, inclusive)) = boundary {
-                if (backwards && row > start) || (!backwards && row < start) || (row == start && !inclusive) {
-                    continue;
+            } else { start };
+            let mut candidate = None;
+            let mut fallback = None;
+            let mut hit = |row, hidden| {
+                total += 1;
+                let entry = (row, hidden, total);
+                if backwards || (wrap.is_none() && fallback.is_none()) {
+                    fallback = Some(entry);
+                }
+                let eligible = if backwards {
+                    (index, row) < (current, boundary)
+                } else {
+                    (index, row) > (current, boundary) || (include_current && (index, row) == (current, boundary))
+                };
+                if eligible && (backwards || (direct.is_none() && candidate.is_none())) {
+                    candidate = Some(entry);
+                }
+            };
+            for (row, line) in file.lines.iter().enumerate() {
+                if line.kind != LineKind::Header && clean(&line.text).contains(&self.query) {
+                    hit(row, None);
+                }
+                let Some(e) = expanded else { continue };
+                let Some(gap) = e.gaps.get(&row) else { continue };
+                let counts = e.revealed.get(&(gap.old, gap.new)).copied().unwrap_or_default();
+                for offset in counts.0..gap.len - counts.1 {
+                    let n = gap.new as usize - 1 + offset;
+                    if e.source.get(n).is_some_and(|text| clean(text).contains(&self.query)) {
+                        hit(row, Some((*gap, offset)));
+                    }
                 }
             }
-            let line = &file.lines[row];
-            if line.kind != LineKind::Header && clean(&line.text).contains(&self.query) {
-                found = Some((row, None));
-                break;
-            }
-            let Some(e) = expanded else { continue };
-            let Some(gap) = e.gaps.get(&row) else { continue };
-            let counts = e.revealed.get(&(gap.old, gap.new)).copied().unwrap_or_default();
-            let hidden = counts.0..gap.len - counts.1;
-            let matches = |offset: &usize| {
-                let n = gap.new as usize - 1 + offset;
-                e.source.get(n).is_some_and(|text| clean(text).contains(&self.query))
-            };
-            let offset = if backwards { hidden.rev().find(matches) } else { hidden.into_iter().find(matches) };
-            if let Some(offset) = offset {
-                found = Some((row, Some((*gap, offset))));
-                break;
+            if let Some(found) = candidate {
+                direct = Some((index, found, loaded));
+            } else if let Some(found) = fallback {
+                wrap = Some((index, found, loaded));
             }
         }
-        let (row, hidden) = found?;
+        let (index, (row, hidden, ordinal), loaded) = direct.or(wrap)?;
         let installed = loaded.is_some();
         if let Some(e) = loaded {
             self.context_job = None;
@@ -272,7 +284,7 @@ impl App {
                 });
             }
         }
-        let Some((gap, offset)) = hidden else { return Some((row, installed)) };
+        let Some((gap, offset)) = hidden else { return Some((index, row, installed, ordinal, total)) };
         let e = self.expanded.as_mut()?;
         let counts = e.revealed.entry((gap.old, gap.new)).or_default();
         if offset + 1 - counts.0 <= gap.len - offset - counts.1 {
@@ -283,7 +295,7 @@ impl App {
         e.rebuild();
         let number = Some(gap.new + offset as u32);
         let row = e.file.lines.iter().position(|line| line.new_line == number)?;
-        Some((row, true))
+        Some((index, row, true, ordinal, total))
     }
 
     pub(super) fn expanded_file(&self, index: usize) -> Option<&Expanded> {
@@ -952,6 +964,7 @@ mod tests {
             let p = app.cursor.position.unwrap();
             let line = &app.display_file(0).lines[p.row];
             assert_eq!(line.new_line, Some(expected));
+            assert_eq!(app.search_position, Some((if expected == 8 { 1 } else { 2 }, 2)));
             assert!(line.text[p.byte..].starts_with("needle"));
             assert!(!app.expanded_file(0).unwrap().is_full());
         }
