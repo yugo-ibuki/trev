@@ -30,7 +30,7 @@ use ratatui::{
 };
 
 use super::{
-    git::{Comparison, LineKind, RefChoice, Repository},
+    git::{Comparison, LineChanges, LineKind, RefChoice, Repository},
     highlight::{self, Spans},
     references::{FileReference, ReferenceIndex},
     viewed::ViewedStore,
@@ -1184,6 +1184,26 @@ impl App {
         changed
     }
 
+    fn open_file_line_changes(&self) -> Option<LineChanges> {
+        if let Overlay::Source(source) = &self.overlay {
+            let comparison = &self.comparison;
+            let head = source.commit == comparison.head_commit;
+            if !head && source.commit != comparison.merge_base {
+                return None;
+            }
+            let file = comparison.files.iter().find(|file| {
+                if head {
+                    file.status != 'D' && file.new_path == source.path
+                } else {
+                    file.status != 'A' && file.old_path == source.path
+                }
+            });
+            return Some(file.map_or_else(LineChanges::default, |file| file.line_changes));
+        }
+        self.current()
+            .map(|index| self.comparison.files[index].line_changes)
+    }
+
     fn draw(&mut self, frame: &mut Frame) {
         self.prepare_code_cursor();
         self.code_viewport.borrow_mut().take();
@@ -1215,8 +1235,16 @@ impl App {
             Span::styled(label, badge),
             Span::raw(format!(" → head: {}", self.head_label())),
         ]);
-        let progress = format!(
-            "確認 {}/{}{}",
+        let mut progress = Line::raw("全体 ");
+        progress
+            .spans
+            .extend(line_change_spans(self.comparison.line_changes()));
+        if let Some(file) = self.open_file_line_changes() {
+            progress.spans.push(Span::raw("   このファイル "));
+            progress.spans.extend(line_change_spans(file));
+        }
+        progress.spans.push(Span::raw(format!(
+            "   確認 {}/{}{}",
             viewed_count,
             self.comparison.files.len(),
             if self.only_unviewed && !self.file_browser.active {
@@ -1224,7 +1252,7 @@ impl App {
             } else {
                 ""
             }
-        );
+        )));
         let hints: &[(&str, &str)] = if self.file_browser.editing {
             &[("絞り込みを確定", "Enter"), ("入力を消去", "Ctrl+U")]
         } else {
@@ -1258,7 +1286,7 @@ impl App {
             guide.spans.extend([Span::raw(spacing), label, binding]);
         }
         frame.render_widget(
-            Paragraph::new(vec![comparison_line, Line::raw(progress), guide])
+            Paragraph::new(vec![comparison_line, progress, guide])
                 .style(Style::default().fg(Color::Cyan)),
             sections[0],
         );
@@ -2153,6 +2181,14 @@ fn clean(text: &str) -> String {
         .collect()
 }
 
+fn line_change_spans(counts: LineChanges) -> [Span<'static>; 3] {
+    [
+        Span::styled(format!("+{}", counts.added), Style::default().fg(Color::Green)),
+        Span::raw(" "),
+        Span::styled(format!("-{}", counts.removed), Style::default().fg(Color::Red)),
+    ]
+}
+
 fn panel(title: &str, focused: bool) -> Block<'static> {
     bordered_panel(focused).title(clean(title))
 }
@@ -2281,12 +2317,8 @@ mod tests {
         let viewed = ViewedStore::load_at(path.clone(), path.join("viewed.json")).unwrap();
         let files = ["a.rs", "b.rs", "c.rs"]
             .iter()
-            .map(|path| FileDiff {
-                old_path: (*path).into(),
-                new_path: (*path).into(),
-                status: 'M',
-                digest: "digest".into(),
-                lines: vec![
+            .map(|path| {
+                let lines = vec![
                     DiffLine {
                         kind: LineKind::Removed,
                         text: "old needle".into(),
@@ -2305,7 +2337,8 @@ mod tests {
                         old_line: Some(13),
                         new_line: Some(13),
                     },
-                ],
+                ];
+                FileDiff::new((*path).into(), (*path).into(), 'M', "digest".into(), lines)
             })
             .collect();
         let app = App {
@@ -2502,6 +2535,35 @@ mod tests {
         assert_eq!(app.diff_offset, 0);
         assert_eq!(app.horizontal, 8);
         assert!(app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+    }
+
+    #[test]
+    fn header_shows_comparison_and_open_file_line_counts() {
+        use ratatui::backend::TestBackend;
+        let (_fixture, mut app) = app();
+        app.comparison.files[1].line_changes.added = 4;
+        let mut terminal = Terminal::new(TestBackend::new(70, 20)).unwrap();
+        let mut header = |app: &mut App| {
+            let frame = terminal.draw(|frame| app.draw(frame)).unwrap();
+            (0..70)
+                .map(|x| frame.buffer[(x, 1)].symbol())
+                .collect::<String>()
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect::<String>()
+        };
+        assert!(header(&mut app).contains("全体+6-3このファイル+1-1"));
+        app.file_browser.query = "b.rs".into();
+        assert!(header(&mut app).contains("全体+6-3このファイル+4-1"));
+        app.overlay = Overlay::Source(Source::new(
+            "headcommit".into(), "plain.txt".into(), 1, "unchanged".into(),
+        ));
+        assert!(header(&mut app).contains("全体+6-3このファイル+0-0"));
+        app.comparison.files[1].old_path = "old.rs".into();
+        app.overlay = Overlay::Source(Source::new(
+            "basecommit".into(), "old.rs".into(), 1, "old".into(),
+        ));
+        assert!(header(&mut app).contains("全体+6-3このファイル+4-1"));
     }
 
     #[test]

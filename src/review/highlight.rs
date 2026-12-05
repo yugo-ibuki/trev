@@ -458,19 +458,19 @@ mod tests {
             old_line,
             new_line,
         };
-        let mut file = FileDiff {
-            old_path: "old.rs".into(),
-            new_path: "new.py".into(),
-            status: 'R',
-            digest: String::new(),
-            lines: vec![
+        let mut file = FileDiff::new(
+            "old.rs".into(),
+            "new.py".into(),
+            'R',
+            String::new(),
+            vec![
                 line(LineKind::Header, "@@ -6,2 +6,3 @@", None, None),
                 line(LineKind::Removed, "inside old", Some(6), None),
                 line(LineKind::Added, "inside new", None, Some(6)),
                 line(LineKind::Context, "shared context", Some(7), Some(7)),
                 line(LineKind::Added, "return \"猫\"", None, Some(9)),
             ],
-        };
+        );
         let result = diff(&repo, &old, &head, &file);
         assert!(result[0].is_none());
         assert!(result[1]
