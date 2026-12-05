@@ -1,6 +1,9 @@
 //! 名前検索は既存の検索結果・ソース描画を使い、戻る場所を保持する。
 use super::*;
-use crate::review::{all_files::ContentResults, symbols};
+use crate::review::{
+    all_files::{ContentHit, ContentResults},
+    symbols, test_paths,
+};
 
 pub(super) struct Symbols {
     commit: String,
@@ -14,10 +17,15 @@ pub(super) struct Symbols {
     selected: usize,
     submitted: Option<(SymbolMode, String)>,
     results: Option<ContentResults>,
+    other_hits: Vec<ContentHit>,
+    showing_tests: bool,
     job: Option<(SymbolMode, String, Job<ContentResults>)>,
     source_job: Option<(String, u32, Job<String>)>,
-    origin: Option<Box<Source>>,
+    pub(super) origin: Option<Box<Source>>,
     error: Option<String>,
+    /// Cmd+B で探したときの、押した場所（パスと行番号）。
+    /// JetBrains と同じく、定義そのものの上なら使用箇所に切り替え、結果が 1 件ならそのまま開く
+    jump_from: Option<(String, u32)>,
 }
 
 // Desktop review_jump::ident_at はマウスの文字位置用。端末では行の候補を順に選ぶため、
@@ -93,7 +101,14 @@ impl Symbols {
     }
 
     pub(super) fn select_row(&mut self, index: usize) {
+        self.editing = false;
         self.selected = index.min(self.count().saturating_sub(1));
+    }
+
+    /// 開いている結果の番号（1 始まり）と結果の件数。結果がなければ None。
+    pub(super) fn position(&self) -> Option<(usize, usize)> {
+        let count = self.results.as_ref()?.hits.len();
+        (count > 0).then_some((self.selected.min(count - 1) + 1, count))
     }
 
     fn new(commit: String, path: String, mode: SymbolMode, origin: Option<Box<Source>>) -> Self {
@@ -110,17 +125,27 @@ impl Symbols {
             selected: 0,
             submitted: None,
             results: None,
+            other_hits: Vec::new(),
+            showing_tests: false,
             job: None,
             source_job: None,
             error: None,
+            jump_from: None,
         }
+    }
+
+    pub(super) fn set_jump_from(&mut self, path: String, line: u32) {
+        self.jump_from = Some((path, line));
     }
 
     fn invalidate(&mut self) {
         self.refresh_scope = false;
+        self.jump_from = None;
         self.selected = 0;
         self.submitted = None;
         self.results = None;
+        self.other_hits.clear();
+        self.showing_tests = false;
         self.source_job = None;
         self.error = None;
     }
@@ -222,7 +247,8 @@ impl App {
             .enumerate()
             .map(|(index, text)| PickLine::new(text, &source.path, false, (index + 1) as u32))
             .collect();
-        let selected = source.offset.min(source.lines.len().saturating_sub(1));
+        let row = source.cursor.position.map_or(source.offset, |position| position.row);
+        let selected = row.min(source.lines.len().saturating_sub(1));
         self.overlay = Overlay::SymbolPicker(Box::new(SymbolPicker {
             lines,
             selected,
@@ -243,13 +269,15 @@ impl App {
                     .map_or(Overlay::None, |source| Overlay::Source(*source));
                 return;
             }
-            KeyCode::Up | KeyCode::Down => {
-                let delta = if key.code == KeyCode::Up { -1 } else { 1 };
+            // 矢印に加えて、Vim と同じ j / k で行、h / l で名前を移る
+            KeyCode::Up | KeyCode::Down | KeyCode::Char('k' | 'j') => {
+                let up = matches!(key.code, KeyCode::Up | KeyCode::Char('k'));
+                let delta = if up { -1 } else { 1 };
                 picker.selected = shifted(picker.selected, delta, picker.lines.len());
                 picker.token = 0;
             }
-            KeyCode::Left => picker.token = picker.token.saturating_sub(1),
-            KeyCode::Right => {
+            KeyCode::Left | KeyCode::Char('h') => picker.token = picker.token.saturating_sub(1),
+            KeyCode::Right | KeyCode::Char('l') => {
                 let count = picker
                     .lines
                     .get(picker.selected)
@@ -385,7 +413,7 @@ impl App {
             .unwrap_or("この行に選べる名前はありません");
         frame.render_widget(
             Paragraph::new(format!(
-                "選択: {name}\n↑↓:行 ←→:名前 Enter/d:定義 Shift+R:使用箇所 Esc:戻る"
+                "選択: {name}\nj/k・↑↓:行 h/l・←→:名前 Enter/d:定義 Shift+R:使用箇所 Esc:戻る"
             ))
             .wrap(Wrap { trim: false }),
             regions[2],
@@ -395,6 +423,52 @@ impl App {
             regions[3],
             &[("戻る", MouseAction::Key(KeyCode::Char('q')))],
         );
+    }
+
+    /// 名前検索の結果から開いたソースで、次 / 前の結果へ移る。最後の次は最初に戻る。
+    /// 同じファイルの中ならその行へ移り、別のファイルならそのファイルを開く。
+    pub(super) fn step_symbol_result(&mut self, mut source: Source, backwards: bool) {
+        let Some(search) = source.symbols.as_mut() else {
+            self.overlay = Overlay::Source(source);
+            return;
+        };
+        let Some((current, count)) = search.position() else {
+            self.overlay = Overlay::Source(source);
+            return;
+        };
+        let current = current - 1;
+        let selected = if backwards {
+            (current + count - 1) % count
+        } else {
+            (current + 1) % count
+        };
+        let hit = &search.results.as_ref().unwrap().hits[selected];
+        let path = hit.path.clone();
+        let line = hit.line;
+        let commit = search.commit.clone();
+        if path == source.path {
+            search.selected = selected;
+            let row = (line.saturating_sub(1) as usize).min(source.lines.len().saturating_sub(1));
+            source.matched = row;
+            source.offset = row.saturating_sub(SOURCE_CONTEXT_ABOVE);
+            source.cursor = cursor::CodeCursor::at_row(row);
+            self.overlay = Overlay::Source(source);
+            return;
+        }
+        match self.repository.file_text(&commit, &path) {
+            Ok(text) => {
+                let mut next = Source::new(commit, path, line, text);
+                next.symbols = source.symbols.take();
+                if let Some(search) = next.symbols.as_mut() {
+                    search.selected = selected;
+                }
+                self.overlay = Overlay::Source(next);
+            }
+            Err(error) => {
+                self.error = Some(format!("ソースを開けません: {error:#}"));
+                self.overlay = Overlay::Source(source);
+            }
+        }
     }
 
     pub(super) fn open_diff_symbols(&mut self, mode: SymbolMode) {
@@ -459,7 +533,15 @@ impl App {
                 && search.mode == mode
             {
                 match result {
-                    Ok(results) => search.results = Some(results),
+                    Ok(mut results) => {
+                        if mode == SymbolMode::Usages {
+                            (results.hits, search.other_hits) = results.hits.into_iter()
+                                .partition(|hit| !test_paths::is_test_path(&hit.path));
+                            search.showing_tests = false;
+                        }
+                        search.results = Some(results);
+                        self.follow_jump(&mut search);
+                    }
                     Err(error) => {
                         search.submitted = None;
                         search.error = Some(format!("検索できません: {error}"));
@@ -477,11 +559,14 @@ impl App {
             match result {
                 Ok(text) => {
                     let mut source = Source::new(search.commit.clone(), path, line, text);
+                    self.focus = Focus::Diff;
                     source.symbols = Some(search);
                     self.overlay = Overlay::Source(source);
                     return true;
                 }
-                Err(error) => search.error = Some(format!("ソースを開けません: {error}")),
+                Err(error) => {
+                    search.error = Some(format!("ソースを開けません: {error}"));
+                }
             }
             changed = true;
         }
@@ -501,7 +586,7 @@ impl App {
                 }
                 return;
             }
-            _ if is_test_filter_key(key, !search.editing) => {
+            _ if is_test_filter_key(key, !search.editing && search.mode != SymbolMode::Usages) => {
                 search.exclude_tests = !search.exclude_tests;
                 self.exclude_test_refs = search.exclude_tests;
                 search.invalidate();
@@ -530,6 +615,17 @@ impl App {
             KeyCode::Char('j') if !search.editing && key.modifiers == KeyModifiers::NONE => {
                 search.selected = shifted(search.selected, 1, search.count());
             }
+            KeyCode::Char('t')
+                if key.modifiers == KeyModifiers::NONE && !search.editing
+                    && search.mode == SymbolMode::Usages && !search.exclude_tests =>
+            {
+                if let Some(results) = &mut search.results {
+                    std::mem::swap(&mut results.hits, &mut search.other_hits);
+                    search.showing_tests = !search.showing_tests;
+                    search.selected = 0;
+                    search.source_job = None;
+                }
+            }
             KeyCode::Char('/') if !search.editing => search.editing = true,
             KeyCode::PageUp => search.selected = search.selected.saturating_sub(self.page_height),
             KeyCode::PageDown => {
@@ -547,25 +643,8 @@ impl App {
                     self.submit_symbols(&mut search);
                 } else if search.editing {
                     search.editing = false;
-                } else if let Some(hit) = search
-                    .results
-                    .as_ref()
-                    .and_then(|results| results.hits.get(search.selected))
-                {
-                    let path = hit.path.clone();
-                    let worker_path = path.clone();
-                    let line = hit.line;
-                    let commit = search.commit.clone();
-                    let repository = self.repository_copy();
-                    let (tx, rx) = mpsc::channel();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(
-                            repository
-                                .file_text(&commit, &worker_path)
-                                .map_err(|error| format!("{error:#}")),
-                        );
-                    });
-                    search.source_job = Some((path, line, rx));
+                } else {
+                    self.load_selected_result(&mut search);
                 }
             }
             _ if search.editing => {
@@ -576,6 +655,61 @@ impl App {
             _ => {}
         }
         self.overlay = Overlay::Symbols(search);
+    }
+
+    /// 選んでいる結果のファイルを読み込み始める。読み終わると poll_symbols がソースを開く。
+    fn load_selected_result(&self, search: &mut Symbols) {
+        let Some(hit) = search
+            .results
+            .as_ref()
+            .and_then(|results| results.hits.get(search.selected))
+        else {
+            return;
+        };
+        let path = hit.path.clone();
+        let worker_path = path.clone();
+        let line = hit.line;
+        let commit = search.commit.clone();
+        let repository = self.repository_copy();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(
+                repository
+                    .file_text(&commit, &worker_path)
+                    .map_err(|error| format!("{error:#}")),
+            );
+        });
+        search.source_job = Some((path, line, rx));
+    }
+
+    /// Cmd+B の結果が届いたときの処理。定義そのものの上で押していたら使用箇所を探し直し、
+    /// 結果が 1 件ならそのまま開く。
+    fn follow_jump(&self, search: &mut Symbols) {
+        let Some((path, line)) = search.jump_from.clone() else {
+            return;
+        };
+        let Some(results) = search.results.as_ref() else {
+            return;
+        };
+        let mut only_origin = !results.hits.is_empty();
+        for hit in &results.hits {
+            if hit.path != path || hit.line != line {
+                only_origin = false;
+            }
+        }
+        if search.mode == SymbolMode::Definitions && only_origin {
+            search.mode = SymbolMode::Usages;
+            search.results = None;
+            search.selected = 0;
+            self.submit_symbols(search);
+            return;
+        }
+        let single = results.hits.len() == 1 && search.other_hits.is_empty();
+        search.jump_from = None;
+        if single {
+            search.selected = 0;
+            self.load_selected_result(search);
+        }
     }
 
     pub(super) fn draw_symbols(&self, frame: &mut Frame, search: &Symbols) {
@@ -632,7 +766,11 @@ impl App {
                 "Enterで検索、/で検索語を編集できます".into()
             })
         } else if search.count() == 0 {
-            Some("一致する候補はありません".into())
+            Some(if !search.other_hits.is_empty() && !search.showing_tests {
+                "処理ファイルに使用箇所はありません。t でテストを表示できます".into()
+            } else {
+                "一致する候補はありません".into()
+            })
         } else {
             None
         };
@@ -672,18 +810,27 @@ impl App {
         } else {
             "開く"
         };
-        self.draw_click_buttons(
-            frame,
-            regions[3],
-            &[
-                (action, MouseAction::Key(KeyCode::Enter)),
-                (
-                    test_filter_label(search.exclude_tests),
-                    MouseAction::ToggleTestReferences,
-                ),
-                ("戻る", MouseAction::Key(KeyCode::Esc)),
-            ],
-        );
+        let mut buttons = vec![
+            (action, MouseAction::Key(KeyCode::Enter)),
+            (
+                test_filter_label(search.exclude_tests),
+                MouseAction::ToggleTestReferences,
+            ),
+            ("戻る", MouseAction::Key(KeyCode::Esc)),
+        ];
+        let group_label;
+        if search.mode == SymbolMode::Usages && !search.exclude_tests
+            && search.results.is_some() && !search.editing
+        {
+            let (active, other) = if search.showing_tests {
+                ("テスト", "処理")
+            } else {
+                ("処理", "テスト")
+            };
+            group_label = format!("{active} {}件 表示中 / t:{other} {}件", search.count(), search.other_hits.len());
+            buttons.push((&group_label, MouseAction::Key(KeyCode::Char('t'))));
+        }
+        self.draw_click_buttons(frame, regions[3], &buttons);
         let limit = if search
             .results
             .as_ref()
@@ -693,7 +840,7 @@ impl App {
         } else {
             ""
         };
-        frame.render_widget(Paragraph::new(format!("名前と構文による候補です。同名の別要素を含む場合があります。{limit}\nTab:定義/使用箇所 j/k・↑↓:移動 /:検索語を編集\nt:テスト除外 Enter:検索/開く Esc:戻る")).wrap(Wrap { trim: false }), regions[4]);
+        frame.render_widget(Paragraph::new(format!("名前と構文による候補です。同名の別要素を含む場合があります。{limit}\nTab:定義/使用箇所 j/k・↑↓:移動 /:検索語を編集\nCtrl+T:テスト除外 / 使用箇所でt:処理・テスト Enter:検索/開く Esc:戻る")).wrap(Wrap { trim: false }), regions[4]);
     }
 }
 
@@ -722,7 +869,7 @@ mod tests {
     }
 
     #[test]
-    fn results_select_with_arrows_and_single_click_but_open_only_explicitly() {
+    fn arrows_preview_results_and_single_click_opens_the_selected_file() {
         use ratatui::backend::TestBackend;
         for mode in [SymbolMode::Definitions, SymbolMode::Usages] {
             let (_fixture, mut app) = super::super::tests::app();
@@ -761,13 +908,6 @@ mod tests {
                 .find_map(|(rect, action)| (*action == MouseAction::SelectRow(0)).then_some(*rect))
                 .unwrap();
             assert!(click(&mut app, rect.x, rect.y, KeyModifiers::NONE));
-            assert!(
-                matches!(&app.overlay, Overlay::Symbols(s) if s.selected == 0 && s.source_job.is_none())
-            );
-            let text = rendered(&mut app);
-            assert!(text.contains("周辺コードfirst.rs:3"));
-            assert!(!text.contains("周辺コードsecond.rs:8"));
-            press(&mut app, KeyCode::Enter);
             assert!(
                 matches!(&app.overlay, Overlay::Symbols(s) if s.source_job.as_ref().is_some_and(|(path, line, _)| path == "first.rs" && *line == 3))
             );
@@ -898,6 +1038,31 @@ mod tests {
     }
 
     #[test]
+    fn picker_moves_with_vim_keys_like_the_arrows() {
+        let (_fixture, mut app) = super::super::tests::app();
+        let source = Source::new(
+            "commit".into(),
+            "a.ts".into(),
+            1,
+            "const one = two;\nconst three = four;".into(),
+        );
+        app.open_source_symbol_picker(source);
+        let mut names = Vec::new();
+        for code in ['l', 'j', 'l', 'h', 'k'] {
+            press(&mut app, KeyCode::Char(code));
+            let Overlay::SymbolPicker(picker) = &app.overlay else {
+                panic!()
+            };
+            names.push(picker.selected_name().map(str::to_owned));
+        }
+        let expected: Vec<Option<String>> = ["two", "three", "four", "three", "one"]
+            .iter()
+            .map(|name| Some((*name).to_owned()))
+            .collect();
+        assert_eq!(names, expected);
+    }
+
+    #[test]
     fn picker_moves_between_unicode_names_and_submits_without_retyping() {
         let (_fixture, mut app) = super::super::tests::app();
         let mut source = Source::new(
@@ -934,7 +1099,7 @@ mod tests {
         assert!(search.job.is_some());
         press(&mut app, KeyCode::Esc);
         assert!(matches!(&app.overlay, Overlay::Source(source)
-            if source.offset == 1 && source.horizontal == 9 && source.commit == "immutable"));
+            if source.offset == 0 && source.horizontal == 9 && source.commit == "immutable"));
     }
 
     #[test]
@@ -1139,13 +1304,14 @@ mod tests {
             panic!()
         };
         assert_eq!(source.commit, "anothercommit");
-        assert_eq!(source.offset, 1);
+        assert_eq!(source.offset, 0);
+        assert_eq!(source.matched, 1);
         assert_eq!(source.path, "found.py");
         // Searches can be nested from the matched source and return one level at a time.
         press(&mut app, KeyCode::Char('R'));
         press(&mut app, KeyCode::Esc);
         assert!(matches!(&app.overlay, Overlay::Source(source) if source.path == "found.py"));
-        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('q'));
         let Overlay::Symbols(search) = &app.overlay else {
             panic!()
         };
@@ -1156,8 +1322,81 @@ mod tests {
             panic!()
         };
         assert_eq!(source.path, "unmodified.py");
-        assert_eq!(source.offset, 2);
+        assert_eq!(source.offset, 0);
         assert_eq!(source.horizontal, 8);
+    }
+
+    #[test]
+    fn symbol_source_is_inline_and_escape_restores_the_origin() {
+        let (_fixture, mut app) = super::super::tests::app();
+        let mut origin = Source::new("old".into(), "origin.rs".into(), 1, "origin".into());
+        origin.horizontal = 2;
+        let search = Symbols::new("old".into(), "origin.rs".into(), SymbolMode::Definitions, Some(Box::new(origin)));
+        let mut target = Source::new("old".into(), "target.rs".into(), 2, "one\ntwo".into());
+        target.symbols = Some(Box::new(search));
+        app.overlay = Overlay::Source(target);
+        assert!(app.inline_code());
+        assert!(matches!(&app.overlay, Overlay::Source(s) if s.path == "target.rs" && s.commit == "old" && s.matched == 1));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(&app.overlay, Overlay::Source(s) if s.path == "origin.rs" && s.horizontal == 2));
+    }
+
+    #[test]
+    fn n_and_shift_n_step_through_results_from_the_opened_source() {
+        let (_fixture, mut app) = super::super::tests::app();
+        app.focus = Focus::Diff;
+        let mut search = Symbols::new("commit".into(), "a.rs".into(), SymbolMode::Usages, None);
+        search.query = "value".into();
+        let mut hits = Vec::new();
+        for line in [3, 20] {
+            hits.push(ContentHit {
+                path: "a.rs".into(),
+                line,
+                text: "value".into(),
+            });
+        }
+        hits.push(ContentHit {
+            path: "missing.rs".into(),
+            line: 1,
+            text: "value".into(),
+        });
+        search.results = Some(ContentResults {
+            hits,
+            truncated: false,
+        });
+        let mut text = String::new();
+        for number in 1..=30 {
+            text.push_str(&format!("line {number}\n"));
+        }
+        let mut source = Source::new("commit".into(), "a.rs".into(), 3, text);
+        source.symbols = Some(Box::new(search));
+        app.overlay = Overlay::Source(source);
+        let opened = |app: &App| match &app.overlay {
+            Overlay::Source(source) => (
+                source.path.clone(),
+                source.matched,
+                source.offset,
+                source.cursor.position.map(|p| p.row),
+            ),
+            _ => panic!(),
+        };
+        assert_eq!(opened(&app), ("a.rs".into(), 2, 0, Some(2)));
+
+        // 同じファイルの次の結果へ。目的の行の上に数行を残す
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(opened(&app), ("a.rs".into(), 19, 14, Some(19)));
+        // 開けないファイルでは移らず、エラーを出す
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(opened(&app), ("a.rs".into(), 19, 14, Some(19)));
+        assert!(app.error.is_some());
+        let position = |app: &App| match &app.overlay {
+            Overlay::Source(source) => source.symbols.as_ref().unwrap().position(),
+            _ => panic!(),
+        };
+        assert_eq!(position(&app), Some((2, 3)));
+        press(&mut app, KeyCode::Char('N'));
+        assert_eq!(opened(&app), ("a.rs".into(), 2, 0, Some(2)));
+        assert_eq!(position(&app), Some((1, 3)));
     }
 
     #[test]
@@ -1213,7 +1452,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         search.job = Some((SymbolMode::Usages, search.query.clone(), rx));
         app.overlay = Overlay::Symbols(Box::new(search));
-        press(&mut app, KeyCode::Char('t'));
+        assert!(!app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)));
         assert!(app.exclude_test_refs);
         assert!(matches!(&app.overlay, Overlay::Symbols(s) if s.exclude_tests && s.refresh_scope));
         tx.send(Ok(ContentResults {
@@ -1445,8 +1684,120 @@ mod tests {
         source.symbols = Some(Box::new(search));
         app.overlay = Overlay::Source(source);
         assert!(rendered(&mut app).contains("[ファイル全体]found.rs検索語:needle[操作中]"));
-        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('q'));
         assert!(matches!(&app.overlay, Overlay::Symbols(search) if search.query == "needle"));
+    }
+
+    #[test]
+    fn command_b_jumps_like_jetbrains_and_switches_to_usages_on_the_definition() {
+        use ratatui::backend::TestBackend;
+        let (_fixture, mut app) = super::super::tests::app();
+        app.focus = Focus::Diff;
+        app.overlay = Overlay::Source(Source::new(
+            "headcommit".into(),
+            "test.rs".into(),
+            1,
+            "fn value() {}".into(),
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Char('l'));
+        }
+        app.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::SUPER));
+        let hit = |path: &str, line| ContentHit {
+            path: path.into(),
+            line,
+            text: "value".into(),
+        };
+        // 検索の結果を差し替えて届ける
+        let deliver = |app: &mut App, hits: Vec<ContentHit>| {
+            let Overlay::Symbols(search) = &mut app.overlay else {
+                panic!()
+            };
+            let (tx, rx) = mpsc::channel();
+            search.job = Some((search.mode, search.query.clone(), rx));
+            tx.send(Ok(ContentResults {
+                hits,
+                truncated: false,
+            }))
+            .unwrap();
+            assert!(app.poll_symbols());
+        };
+        assert!(matches!(&app.overlay, Overlay::Symbols(s)
+            if s.query == "value" && s.mode == SymbolMode::Definitions
+                && s.jump_from == Some(("test.rs".into(), 1))));
+
+        // 定義そのものの上で押したので、使用箇所を探し直す
+        deliver(&mut app, vec![hit("test.rs", 1)]);
+        assert!(matches!(&app.overlay, Overlay::Symbols(s)
+            if s.mode == SymbolMode::Usages && s.results.is_none() && s.job.is_some()));
+
+        // 使用箇所が 1 件なら、そのまま開く
+        deliver(&mut app, vec![hit("other.rs", 5)]);
+        assert!(matches!(&app.overlay, Overlay::Symbols(s)
+            if s.source_job.as_ref().is_some_and(|(path, line, _)| path == "other.rs" && *line == 5)));
+    }
+
+    #[test]
+    fn usage_results_start_with_production_and_switch_to_tests() {
+        let (_fixture, mut app) = super::super::tests::app();
+        app.search_symbol("HEAD".into(), "lib.rs".into(), "run".into(), SymbolMode::Usages, None);
+        let Overlay::Symbols(search) = &mut app.overlay else { panic!() };
+        let (tx, rx) = mpsc::channel();
+        search.job = Some((search.mode, search.query.clone(), rx));
+        let hits = ["tests/cli.rs", "src/main.rs"].into_iter().map(|path| ContentHit {
+            path: path.into(), line: 1, text: "run()".into(),
+        }).collect();
+        tx.send(Ok(ContentResults { hits, truncated: false })).unwrap();
+        assert!(app.poll_symbols());
+        for expected in ["src/main.rs", "tests/cli.rs", "src/main.rs"] {
+            let Overlay::Symbols(search) = &app.overlay else { panic!() };
+            assert_eq!(search.count(), 1);
+            assert_eq!(search.results.as_ref().unwrap().hits[0].path, expected);
+            press(&mut app, KeyCode::Char('t'));
+        }
+    }
+
+    #[test]
+    fn command_b_lists_results_when_there_are_several() {
+        use ratatui::backend::TestBackend;
+        let (_fixture, mut app) = super::super::tests::app();
+        app.focus = Focus::Diff;
+        app.overlay = Overlay::Source(Source::new(
+            "headcommit".into(),
+            "test.rs".into(),
+            1,
+            "call(value);".into(),
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        for _ in 0..5 {
+            press(&mut app, KeyCode::Char('l'));
+        }
+        app.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::SUPER));
+        let Overlay::Symbols(search) = &mut app.overlay else {
+            panic!()
+        };
+        assert_eq!(search.query, "value");
+        let (tx, rx) = mpsc::channel();
+        search.job = Some((search.mode, search.query.clone(), rx));
+        let mut hits = Vec::new();
+        for path in ["a.rs", "b.rs"] {
+            hits.push(ContentHit {
+                path: path.into(),
+                line: 3,
+                text: "fn value".into(),
+            });
+        }
+        tx.send(Ok(ContentResults {
+            hits,
+            truncated: false,
+        }))
+        .unwrap();
+        assert!(app.poll_symbols());
+        assert!(matches!(&app.overlay, Overlay::Symbols(s)
+            if s.mode == SymbolMode::Definitions && s.count() == 2 && s.source_job.is_none()));
     }
 
     #[test]

@@ -19,27 +19,30 @@ pub(super) struct Expanded {
     original: FileDiff,
     file: FileDiff,
     pub(super) gaps: HashMap<usize, Gap>,
+    opened_ends: Vec<(usize, (u32, u32))>, // 全開になった区間の末尾（折りたたみ前の行）
     revealed: HashMap<(u32, u32), (usize, usize)>,
     full: bool,
+    /// 閉じているブロックの先頭の行
+    pub(super) folded: HashSet<fold::FoldKey>,
+    /// 折りたたむ前の行。ブロックの範囲はこの行で決める
+    unfolded: Vec<DiffLine>,
+    /// 表示する行ごとの、折りたたむ前の行の位置。折りたたみの案内の行は None
+    origins: Vec<Option<usize>>,
+    /// 折りたたみの案内の行の位置から、そのブロックのキーを引く表
+    pub(super) fold_summaries: HashMap<usize, fold::FoldKey>,
+}
+
+/// 表示の行を作り直す前後で、カーソルの位置を保つための目印
+struct CursorAnchor {
+    line: fold::FoldKey,
+    byte: usize,
+    screen_row: usize,
 }
 
 pub(super) struct OpenedContext {
     revealed: HashMap<(u32, u32), (usize, usize)>,
     full: bool,
-}
-
-fn hunk(text: &str) -> Option<(u32, u32, u32, u32)> {
-    let mut parts = text.strip_prefix("@@ ")?.split_whitespace();
-    fn side(s: &str) -> Option<(u32, u32)> {
-        let mut p = s.get(1..)?.split(',');
-        Some((
-            p.next()?.parse().ok()?,
-            p.next().map_or(Some(1), |n| n.parse().ok())?,
-        ))
-    }
-    let (old, oc) = side(parts.next()?)?;
-    let (new, nc) = side(parts.next()?)?;
-    Some((old, oc, new, nc))
+    folded: HashSet<fold::FoldKey>,
 }
 
 impl Expanded {
@@ -54,8 +57,13 @@ impl Expanded {
             original: file.clone(),
             file,
             gaps: HashMap::new(),
+            opened_ends: Vec::new(),
             revealed: HashMap::new(),
             full: false,
+            folded: HashSet::new(),
+            unfolded: Vec::new(),
+            origins: Vec::new(),
+            fold_summaries: HashMap::new(),
         };
         result.rebuild();
         result
@@ -67,6 +75,7 @@ impl Expanded {
         let (front, back) = self.revealed.get(&(old, new)).copied().unwrap_or_default();
         let front = if self.full { len } else { front.min(len) };
         let back = back.min(len - front);
+        let start_row = self.file.lines.len();
         for offset in 0..front {
             self.context(old, new, offset);
         }
@@ -100,6 +109,9 @@ impl Expanded {
         for offset in len - back..len {
             self.context(old, new, offset);
         }
+        if !self.full && hidden == 0 && self.file.lines.len() > start_row {
+            self.opened_ends.push((self.file.lines.len() - 1, (old, new)));
+        }
     }
     fn context(&mut self, old: u32, new: u32, offset: usize) {
         let n = new + offset as u32;
@@ -112,39 +124,31 @@ impl Expanded {
             });
         }
     }
-    fn rebuild(&mut self) {
+    pub(super) fn rebuild(&mut self) {
         self.file.lines.clear();
         self.gaps.clear();
+        self.opened_ends.clear();
         let mut end = (1u32, 1u32);
         let mut seen = false;
         for line in self.original.lines.clone() {
-            if let Some((old, oc, new, nc)) = (line.kind == LineKind::Header)
-                .then(|| hunk(&line.text))
-                .flatten()
-            {
-                // A zero-count side names the line before the insertion/deletion.
-                let start = (old + u32::from(oc == 0), new + u32::from(nc == 0));
-                let old_gap = start.0.saturating_sub(end.0);
-                let new_gap = start.1.saturating_sub(end.1);
-                if old_gap == new_gap {
-                    self.gap(end.0, end.1, new_gap as usize, !seen, false);
-                }
-                end = (start.0 + oc, start.1 + nc);
-                seen = true;
-            }
+            // 行番号が飛んだ分だけ、旧側・新側に共通の省略区間がある。
+            let gap = if let Some(old) = line.old_line {
+                old.saturating_sub(end.0)
+            } else if let Some(new) = line.new_line {
+                new.saturating_sub(end.1)
+            } else {
+                self.file.lines.push(line);
+                continue;
+            };
+            self.gap(end.0, end.1, gap as usize, !seen, false);
+            end.0 += gap + u32::from(line.old_line.is_some());
+            end.1 += gap + u32::from(line.new_line.is_some());
+            seen = true;
             self.file.lines.push(line);
         }
-        if seen {
-            let remaining = self
-                .source
-                .len()
-                .saturating_add(1)
-                .saturating_sub(end.1 as usize);
-            self.gap(end.0, end.1, remaining, false, true);
-        }
-        if !seen {
-            self.gap(1, 1, self.source.len(), false, true);
-        }
+        let remaining = self.source.len().saturating_sub((end.1 - 1) as usize);
+        self.gap(end.0, end.1, remaining, false, true);
+        self.apply_folds();
         use std::hash::{Hash, Hasher};
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         for line in &self.file.lines {
@@ -156,7 +160,132 @@ impl Expanded {
     }
 }
 
+impl Expanded {
+    /// 閉じたブロックを案内の行に置き換え、省略区間の行の位置も付け直す。
+    fn apply_folds(&mut self) {
+        self.unfolded = std::mem::take(&mut self.file.lines);
+        let (shown, origins, summaries) = fold::apply_folds(&self.unfolded, &self.folded);
+        let mut gaps = HashMap::new();
+        for (row, origin) in origins.iter().enumerate() {
+            if let Some(gap) = origin.and_then(|origin| self.gaps.get(&origin)) {
+                gaps.insert(row, *gap);
+            }
+        }
+        self.gaps = gaps;
+        self.file.lines = shown;
+        self.origins = origins;
+        self.fold_summaries = summaries;
+    }
+
+    pub(super) fn unfolded_lines(&self) -> &[DiffLine] {
+        &self.unfolded
+    }
+
+    /// 表示中の行に対応する、折りたたむ前の行の位置。
+    pub(super) fn unfolded_index(&self, row: usize) -> Option<usize> {
+        self.origins.get(row).copied().flatten()
+    }
+
+    /// 折りたたむ前の行が表示される位置。閉じたブロックの中なら、そのブロックの先頭の位置。
+    pub(super) fn visible_row(&self, line: usize) -> Option<usize> {
+        let mut nearest = None;
+        for (row, origin) in self.origins.iter().enumerate() {
+            match origin {
+                Some(origin) if *origin == line => return Some(row),
+                Some(origin) if *origin < line => nearest = Some(row),
+                Some(_) => break,
+                None => {}
+            }
+        }
+        nearest
+    }
+}
+
 impl App {
+    /// 表示行を順に調べ、省略区間では同じスナップショットの未表示行も調べる。
+    pub(super) fn find_context_match(
+        &mut self,
+        index: usize,
+        backwards: bool,
+        boundary: Option<(usize, bool)>,
+    ) -> Option<(usize, bool)> {
+        let original = &self.comparison.files[index];
+        let mut loaded = None;
+        if self.expanded_file(index).is_none() && original.status != 'D' {
+            if let Ok(text) = self.repository.file_text(&self.comparison.head_commit, &original.new_path) {
+                let mut e = Expanded::new(self.original_color_key(index), original.clone(), text);
+                if let Some(saved) = self.context_history.get(&e.key) {
+                    e.revealed.clone_from(&saved.revealed);
+                    e.folded.clone_from(&saved.folded);
+                    e.full = saved.full;
+                    e.rebuild();
+                }
+                loaded = Some(e);
+            }
+        }
+        let expanded = loaded.as_ref().or_else(|| self.expanded_file(index));
+        let file = expanded.map_or(original, |e| &e.file);
+        let boundary = boundary.map(|(row, inclusive)| {
+            let row = if loaded.is_some() {
+                original.lines.get(row).and_then(|line| file.lines.iter().position(|shown|
+                    shown.kind == line.kind && fold::fold_key(shown) == fold::fold_key(line)
+                )).unwrap_or(0)
+            } else { row };
+            (row, inclusive)
+        });
+        let mut found = None;
+        for i in 0..file.lines.len() {
+            let row = if backwards { file.lines.len() - 1 - i } else { i };
+            if let Some((start, inclusive)) = boundary {
+                if (backwards && row > start) || (!backwards && row < start) || (row == start && !inclusive) {
+                    continue;
+                }
+            }
+            let line = &file.lines[row];
+            if line.kind != LineKind::Header && clean(&line.text).contains(&self.query) {
+                found = Some((row, None));
+                break;
+            }
+            let Some(e) = expanded else { continue };
+            let Some(gap) = e.gaps.get(&row) else { continue };
+            let counts = e.revealed.get(&(gap.old, gap.new)).copied().unwrap_or_default();
+            let hidden = counts.0..gap.len - counts.1;
+            let matches = |offset: &usize| {
+                let n = gap.new as usize - 1 + offset;
+                e.source.get(n).is_some_and(|text| clean(text).contains(&self.query))
+            };
+            let offset = if backwards { hidden.rev().find(matches) } else { hidden.into_iter().find(matches) };
+            if let Some(offset) = offset {
+                found = Some((row, Some((*gap, offset))));
+                break;
+            }
+        }
+        let (row, hidden) = found?;
+        let installed = loaded.is_some();
+        if let Some(e) = loaded {
+            self.context_job = None;
+            self.context_attempt = Some(e.key.clone());
+            self.context_history.remove(&e.key);
+            if let Some(previous) = self.expanded.replace(e) {
+                self.context_history.insert(previous.key, OpenedContext {
+                    revealed: previous.revealed, folded: previous.folded, full: previous.full,
+                });
+            }
+        }
+        let Some((gap, offset)) = hidden else { return Some((row, installed)) };
+        let e = self.expanded.as_mut()?;
+        let counts = e.revealed.entry((gap.old, gap.new)).or_default();
+        if offset + 1 - counts.0 <= gap.len - offset - counts.1 {
+            counts.0 = (offset + 1).div_ceil(EXPAND_STEP).saturating_mul(EXPAND_STEP).min(gap.len - counts.1);
+        } else {
+            counts.1 = (gap.len - offset).div_ceil(EXPAND_STEP).saturating_mul(EXPAND_STEP).min(gap.len - counts.0);
+        }
+        e.rebuild();
+        let number = Some(gap.new + offset as u32);
+        let row = e.file.lines.iter().position(|line| line.new_line == number)?;
+        Some((row, true))
+    }
+
     pub(super) fn expanded_file(&self, index: usize) -> Option<&Expanded> {
         self.expanded
             .as_ref()
@@ -223,12 +352,16 @@ impl App {
                     .filter(|&i| expanded.key == self.original_color_key(i))
                 {
                     if let Some(previous) = self.expanded.take() {
-                        if previous.full || !previous.revealed.is_empty() {
+                        if previous.full
+                            || !previous.revealed.is_empty()
+                            || !previous.folded.is_empty()
+                        {
                             self.context_history.insert(
                                 previous.key,
                                 OpenedContext {
                                     revealed: previous.revealed,
                                     full: previous.full,
+                                    folded: previous.folded,
                                 },
                             );
                         }
@@ -236,6 +369,7 @@ impl App {
                     if let Some(opened) = self.context_history.remove(&expanded.key) {
                         expanded.revealed = opened.revealed;
                         expanded.full = opened.full;
+                        expanded.folded = opened.folded;
                         expanded.rebuild();
                     }
                     let original = &self.comparison.files[index].lines;
@@ -301,6 +435,10 @@ impl App {
         }
     }
     pub(super) fn expand_gap(&mut self, row: usize, all: bool, backwards: bool) -> bool {
+        self.expand_gap_with_anchor(row, all, backwards, false)
+    }
+
+    fn expand_gap_with_anchor(&mut self, row: usize, all: bool, backwards: bool, keep_screen_row: bool) -> bool {
         let Some(index) = self.current() else {
             return false;
         };
@@ -327,14 +465,98 @@ impl App {
         } else {
             counts.0 += amount
         }
-        expanded.rebuild();
-        self.cursor = Default::default();
+        let anchor = self.cursor_anchor();
+        self.expanded.as_mut().unwrap().rebuild();
         // Keep the clicked gap's near edge at its screen position.
         if row < self.diff_offset {
             self.diff_offset += amount;
         }
+        // 画面はそのままにして、カーソルは同じ行に残す（広げた行の分だけ下にずれることがある）
+        if !self.restore_cursor_anchor(anchor, keep_screen_row) {
+            self.cursor = Default::default();
+        }
         true
     }
+
+    /// 表示の行を作り直す前に、カーソルの行（旧行番号と新行番号）と、画面上の高さを覚える。
+    fn cursor_anchor(&self) -> Option<CursorAnchor> {
+        let index = self.current()?;
+        let position = self.cursor.position?;
+        let line = self.display_file(index).lines.get(position.row)?;
+        if line.kind == LineKind::Header {
+            return None;
+        }
+        Some(CursorAnchor {
+            line: fold::fold_key(line),
+            byte: position.byte,
+            screen_row: position.row.checked_sub(self.diff_offset)?,
+        })
+    }
+
+    /// 作り直したあとも、同じ行にカーソルを置く。keep_screen_row が true なら画面上の同じ高さに見えるようにする。
+    /// false なら画面（スクロール位置）は動かさず、カーソルが画面の外に出るときは画面の端の行に留める。
+    /// その行が見つからなければ false を返す。
+    fn restore_cursor_anchor(&mut self, anchor: Option<CursorAnchor>, keep_screen_row: bool) -> bool {
+        let Some(anchor) = anchor else {
+            return false;
+        };
+        let Some(index) = self.current() else {
+            return false;
+        };
+        let lines = &self.display_file(index).lines;
+        let Some(row) = lines
+            .iter()
+            .position(|line| line.kind != LineKind::Header && fold::fold_key(line) == anchor.line)
+        else {
+            return false;
+        };
+        let mut row = row;
+        let mut byte = anchor.byte;
+        if keep_screen_row {
+            self.diff_offset = row.saturating_sub(anchor.screen_row);
+        } else {
+            let last_visible = (self.diff_offset + self.page_height).saturating_sub(1);
+            let clamped = row.clamp(self.diff_offset, last_visible);
+            if clamped != row {
+                row = clamped;
+                byte = 0;
+                // 見出しの行にはカーソルを置けないので、その上の行にする
+                while row > self.diff_offset
+                    && lines.get(row).is_some_and(|line| line.kind == LineKind::Header)
+                {
+                    row -= 1;
+                }
+            }
+        }
+        self.cursor = Default::default();
+        self.cursor.position = Some(super::cursor::Position { row, byte });
+        true
+    }
+    pub(super) fn toggle_gap_above_cursor(&mut self, all: bool) {
+        if !matches!(self.overlay, Overlay::None) {
+            return;
+        }
+        let Some(anchor) = self.cursor_anchor() else { return };
+        let row = self.cursor.position.unwrap().row;
+        let index = self.current().unwrap();
+        let Some(e) = self.expanded_file(index) else { return };
+        let Some(origin) = e.unfolded_index(row) else { return };
+        let hidden = e.gaps.keys().filter(|&&r| r < row).max().copied();
+        let hidden_origin = hidden.and_then(|r| e.unfolded_index(r));
+        let opened = e.opened_ends.iter().rev().find(|(end, _)| *end < origin);
+        if let Some(&(_, key)) = opened.filter(|(end, _)| hidden_origin.is_none_or(|r| *end > r)) {
+            let e = self.expanded.as_mut().unwrap();
+            e.revealed.remove(&key);
+            e.rebuild();
+        } else if let Some(target) = hidden {
+            self.expand_gap_with_anchor(target, all, true, true);
+            return;
+        } else {
+            return;
+        }
+        self.restore_cursor_anchor(Some(anchor), true);
+    }
+
     pub(super) fn expand_visible_gap(&mut self, all: bool) {
         let Some(index) = self.current() else { return };
         if let Some((row, top)) = self
@@ -451,6 +673,7 @@ impl App {
         {
             return;
         }
+        let cursor_anchor = self.cursor_anchor();
         let anchor = self
             .display_file(index)
             .lines
@@ -460,6 +683,10 @@ impl App {
         e.full = !e.full;
         e.rebuild();
         self.focus = Focus::Diff;
+        if self.restore_cursor_anchor(cursor_anchor, true) {
+            return;
+        }
+        let e = self.expanded.as_ref().unwrap();
         self.cursor = Default::default();
         self.diff_offset = anchor
             .and_then(|(old, new)| {
@@ -483,12 +710,6 @@ mod tests {
         let f = &mut app.comparison.files[0];
         f.lines = vec![
             DiffLine {
-                kind: LineKind::Header,
-                text: "@@ -51,2 +51,3 @@".into(),
-                old_line: None,
-                new_line: None,
-            },
-            DiffLine {
                 kind: LineKind::Context,
                 text: "line51".into(),
                 old_line: Some(51),
@@ -511,12 +732,6 @@ mod tests {
                 text: "line53".into(),
                 old_line: None,
                 new_line: Some(53),
-            },
-            DiffLine {
-                kind: LineKind::Header,
-                text: "@@ -103 +104 @@".into(),
-                old_line: None,
-                new_line: None,
             },
             DiffLine {
                 kind: LineKind::Removed,
@@ -608,7 +823,8 @@ mod tests {
             if source.from_diff && source.commit == "headcommit" && source.path == "a.rs"
             && source.lines.len() == 155 && source.lines.first().unwrap() == "line1"
             && source.lines[51] == "line52" && !source.lines.iter().any(|line| line == "old")
-            && source.offset == 51));
+            && source.offset == 46
+                && source.cursor.position.map(|p| p.row) == Some(51)));
         assert!(app.focus == Focus::Diff);
         let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
         let buffer = terminal.draw(|frame| app.draw(frame)).unwrap().buffer;
@@ -674,7 +890,7 @@ mod tests {
 
         let (_fixture, mut app) = expanded();
         let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
-        let mut check = |app: &mut App, title: &str, button: Option<&str>| {
+        let mut check = |app: &mut App, title: &str, hint: Option<&str>| {
             let buffer = terminal.draw(|frame| app.draw(frame)).unwrap().buffer;
             let pane = app.mouse_panes[1];
             let row = |x, end, y| {
@@ -685,16 +901,17 @@ mod tests {
             };
             let actual = row(pane.x + 1, pane.right() - 1, pane.y);
             assert!(actual.starts_with(title), "{actual:?}");
-            if let Some(button) = button {
-                assert!(row(0, buffer.area.width, 2).contains(button));
+            if let Some(hint) = hint {
+                assert!(row(0, buffer.area.width, 2).contains(hint));
+                assert!((0..buffer.area.width).all(|x| app.mouse_control_at(x, 2).is_none()));
             }
         };
 
         app.focus = Focus::Files;
         app.expand_gap(0, false, true);
-        check(&mut app, "[差分]a.rs", Some("全体を表示"));
+        check(&mut app, "[差分]a.rs", Some("ブランチ差分／未コミット:w"));
         press(&mut app, KeyCode::Char('a'));
-        check(&mut app, "[全体＋差分]a.rs[操作中]", Some("差分に戻る"));
+        check(&mut app, "[全体＋差分]a.rs[操作中]", Some("差分を検索:/"));
         press(&mut app, KeyCode::Tab);
         check(&mut app, "[全体＋差分]a.rs旧行/新行", None);
         press(&mut app, KeyCode::Tab);
@@ -718,7 +935,51 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         check(&mut app, "[全体＋差分]a.rs[操作中]", None);
         press(&mut app, KeyCode::Char('a'));
-        check(&mut app, "[差分]a.rs[操作中]", Some("全体を表示"));
+        check(&mut app, "[差分]a.rs[操作中]", Some("定義／使用箇所:Cmd+B"));
+    }
+
+    #[test]
+    fn search_reveals_hidden_matches_in_both_directions() {
+        let (_fixture, mut app) = expanded();
+        let e = app.expanded.as_mut().unwrap();
+        e.source[7] = "first needle".into();
+        e.source[97] = "second needle".into();
+        app.query = "needle".into();
+        for (backwards, include_current, expected) in [
+            (false, true, 8), (false, false, 98), (true, false, 8), (true, false, 98),
+        ] {
+            app.search(backwards, include_current);
+            let p = app.cursor.position.unwrap();
+            let line = &app.display_file(0).lines[p.row];
+            assert_eq!(line.new_line, Some(expected));
+            assert!(line.text[p.byte..].starts_with("needle"));
+            assert!(!app.expanded_file(0).unwrap().is_full());
+        }
+    }
+
+    #[test]
+    fn combined_search_reveals_context_in_an_unopened_file() {
+        let (_fixture, mut app) = expanded();
+        let root = &app.repository.root;
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git").current_dir(root).args(args).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        let mut lines = vec!["unchanged"; 30];
+        lines[25] = "hidden in second file";
+        std::fs::write(root.join("b.rs"), lines.join("\n")).unwrap();
+        git(&["add", "b.rs"]);
+        git(&["-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "snapshot"]);
+        app.comparison.head_commit = git(&["rev-parse", "HEAD"]);
+        std::fs::write(root.join("b.rs"), "different working copy").unwrap();
+        app.combined_diff = true;
+        app.query = "hidden in second file".into();
+        app.search(false, true);
+        assert_eq!(app.current(), Some(1));
+        let row = app.cursor.position.unwrap().row;
+        assert_eq!(app.display_file(1).lines[row].new_line, Some(26));
     }
 
     #[test]
@@ -752,12 +1013,6 @@ mod tests {
         let mut f = app.comparison.files[0].clone();
         f.lines = vec![
             DiffLine {
-                kind: LineKind::Header,
-                text: "@@ -0,0 +1 @@".into(),
-                old_line: None,
-                new_line: None,
-            },
-            DiffLine {
                 kind: LineKind::Added,
                 text: "inserted".into(),
                 old_line: None,
@@ -773,6 +1028,62 @@ mod tests {
         app.search(false, true);
         assert_eq!(app.diff_offset, 0);
     }
+    #[test]
+    fn expanding_a_gap_keeps_the_screen_and_the_cursor_line() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let (_fixture, mut app) = expanded();
+        app.focus = Focus::Diff;
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        // 見出しでない 2 行目にカーソルを置く
+        let lines = &app.display_file(0).lines;
+        let mut target = None;
+        for (row, line) in lines.iter().enumerate() {
+            if line.kind != LineKind::Header && target.is_none() && row > 1 {
+                target = Some(row);
+            }
+        }
+        let row = target.unwrap();
+        let line = (lines[row].old_line, lines[row].new_line);
+        app.cursor.position = Some(super::super::cursor::Position { row, byte: 0 });
+        let offset = app.diff_offset;
+
+        // 上の区間を広げても、画面は動かず、カーソルは同じ行に残る
+        assert!(app.expand_gap(0, false, true));
+        assert_eq!(app.diff_offset, offset);
+        let cursor_row = app.cursor.position.unwrap().row;
+        let cursor_line = &app.display_file(0).lines[cursor_row];
+        assert_eq!((cursor_line.old_line, cursor_line.new_line), line);
+
+        // ファイル全体の表示に切り替えても、同じ行が画面上の同じ高さに残る
+        let screen_row = cursor_row - app.diff_offset;
+        app.toggle_full_file();
+        let cursor_row = app.cursor.position.unwrap().row;
+        let cursor_line = &app.display_file(0).lines[cursor_row];
+        assert_eq!((cursor_line.old_line, cursor_line.new_line), line);
+        assert_eq!(cursor_row - app.diff_offset, screen_row);
+    }
+
+    #[test]
+    fn cursor_opens_and_closes_the_nearest_preceding_gap() {
+        let (_fixture, mut app) = expanded();
+        let row = app.display_file(0).lines.iter().position(|l| l.new_line == Some(104)).unwrap();
+        app.cursor.position = Some(super::super::cursor::Position { row, byte: 2 });
+        app.toggle_gap_above_cursor(false);
+        let e = app.expanded_file(0).unwrap();
+        assert_eq!(e.revealed.get(&(53, 54)), Some(&(0, 20)));
+        assert!(e.gaps.contains_key(&0));
+        app.toggle_gap_above_cursor(true);
+        assert_eq!(app.expanded_file(0).unwrap().gaps.len(), 2);
+        app.toggle_gap_above_cursor(false);
+        let e = app.expanded_file(0).unwrap();
+        assert!(e.revealed.is_empty());
+        assert_eq!(e.gaps.len(), 3);
+        let cursor = app.cursor.position.unwrap();
+        assert_eq!(e.file.lines[cursor.row].new_line, Some(104));
+        assert_eq!(cursor.byte, 2);
+    }
+
     #[test]
     fn keyboard_and_rendered_arrow_click_reveal_same_top_rows() {
         use ratatui::{backend::TestBackend, Terminal};

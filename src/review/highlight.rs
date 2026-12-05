@@ -1,4 +1,4 @@
-//! 文法による色付け。端末の ANSI パレットを使い、通常の文字色と行の地色は上書きしない。
+//! 文法による色付け。暗い背景向けの落ち着いた色（One Dark に近い配色）を使い、通常の文字色と行の地色は上書きしない。
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -27,6 +27,9 @@ fn extension(path: &str) -> Option<&'static str> {
         "dart" => Some("dart"),
         "rs" => Some("rs"),
         "py" | "pyw" | "pyi" => Some("py"),
+        "go" => Some("go"),
+        "json" => Some("json"),
+        "md" | "markdown" => Some("md"),
         _ => None,
     }
 }
@@ -43,7 +46,7 @@ fn syntaxes() -> &'static SyntaxSet {
     SYNTAXES.get_or_init(two_face::syntax::extra_newlines)
 }
 
-// Syntect 内でだけ使う分類 ID。実際に描く色は terminal_style の ANSI 色。
+// Syntect 内でだけ使う分類 ID。実際に描く色は terminal_style で決める。
 fn marker(id: u8) -> SyntaxColor {
     SyntaxColor {
         r: id,
@@ -60,13 +63,39 @@ fn theme() -> &'static Theme {
             foreground: Some(marker(0)),
             ..Default::default()
         },
+        // 同じ文字に複数の分類が当たるときは、より詳しい分類が優先される。
         scopes: [
-            ("keyword, storage", 1),
+            ("keyword, storage, storage.type.keyword", 1),
             ("string", 2),
-            ("constant.numeric, constant.language", 3),
-            ("entity.name.type, support.type, support.class", 4),
-            ("entity.name.function, support.function", 5),
+            (
+                "constant.numeric, constant.language, constant.other, entity.name.constant, variable.other.constant",
+                3,
+            ),
+            (
+                "entity.name.type, support.type, support.class, entity.name.class, entity.name.struct, entity.name.enum, entity.name.trait, storage.type.go",
+                4,
+            ),
+            (
+                "entity.name.function, support.function, variable.function, meta.function-call.identifier",
+                5,
+            ),
             ("comment", 6),
+            ("keyword.operator, constant.character.escape", 7),
+            (
+                "variable.language, support.macro, entity.name.macro, meta.annotation, meta.attribute, entity.other.attribute-name, storage.type.annotation",
+                8,
+            ),
+            // JSON: 値の文字列と見分けられるよう、キーは別の色にする
+            ("meta.mapping.key string", 8),
+            // Markdown
+            ("markup.heading", 5),
+            ("markup.bold", 3),
+            ("markup.italic", 1),
+            ("markup.raw.inline", 2),
+            ("punctuation.definition.raw, markup.quote", 6),
+            ("meta.link.inline.description, meta.link.reference.description", 7),
+            ("markup.underline.link", 6),
+            ("punctuation.definition.list_item, markup.list.numbered.bullet", 8),
         ]
         .into_iter()
         .map(|(scope, id)| ThemeItem {
@@ -81,14 +110,33 @@ fn theme() -> &'static Theme {
     })
 }
 
+/// キーワード（紫）
+pub(super) const KEYWORD: Color = Color::Rgb(198, 120, 221);
+/// 文字列（緑）
+pub(super) const STRING: Color = Color::Rgb(152, 195, 121);
+/// 数値・定数（橙）
+pub(super) const CONSTANT: Color = Color::Rgb(209, 154, 102);
+/// 型（黄）
+pub(super) const TYPE: Color = Color::Rgb(229, 192, 123);
+/// 関数（青）
+pub(super) const FUNCTION: Color = Color::Rgb(97, 175, 239);
+/// コメント（灰）
+pub(super) const COMMENT: Color = Color::Rgb(127, 132, 142);
+/// 演算子・エスケープ（水色）
+pub(super) const OPERATOR: Color = Color::Rgb(86, 182, 194);
+/// self やマクロ、属性（赤）
+pub(super) const SPECIAL: Color = Color::Rgb(224, 108, 117);
+
 fn terminal_style(color: SyntaxColor) -> Style {
     let color = match color.r {
-        1 => Color::Magenta,
-        2 => Color::Green,
-        3 => Color::Yellow,
-        4 => Color::Blue,
-        5 => Color::Cyan,
-        6 => Color::DarkGray,
+        1 => KEYWORD,
+        2 => STRING,
+        3 => CONSTANT,
+        4 => TYPE,
+        5 => FUNCTION,
+        6 => COMMENT,
+        7 => OPERATOR,
+        8 => SPECIAL,
         _ => return Style::default(),
     };
     Style::default().fg(color)
@@ -221,7 +269,7 @@ mod tests {
         ] {
             let result = source(path, text).unwrap();
             assert_eq!(body(&result[0]), text);
-            for color in [Color::Magenta, Color::Green, Color::DarkGray] {
+            for color in [KEYWORD, STRING, COMMENT] {
                 assert!(
                     result[0].iter().any(|span| span.style.fg == Some(color)),
                     "{path}: {color:?} {result:?}"
@@ -229,6 +277,37 @@ mod tests {
             }
             assert!(result[0].iter().all(|span| span.style.bg.is_none()));
         }
+    }
+
+    #[test]
+    fn json_markdown_and_go_get_their_own_colors() {
+        let json = source("a.json", "{\"name\": \"猫\", \"count\": 12}").unwrap();
+        let mut json_colors = Vec::new();
+        for span in &json[0] {
+            json_colors.push((span.content.to_string(), span.style.fg));
+        }
+        assert!(json_colors.contains(&("name".into(), Some(SPECIAL))));
+        assert!(json_colors.contains(&("猫".into(), Some(STRING))));
+        assert!(json_colors.contains(&("12".into(), Some(CONSTANT))));
+
+        let markdown = source("a.md", "# 見出し\n- **太字** と `code`\n").unwrap();
+        assert!(markdown[0].iter().all(|span| span.style.fg == Some(FUNCTION)));
+        assert!(markdown[1]
+            .iter()
+            .any(|span| span.content == "太字" && span.style.fg == Some(CONSTANT)));
+        assert!(markdown[1]
+            .iter()
+            .any(|span| span.content == "code" && span.style.fg == Some(STRING)));
+
+        let go = source("a.go", "func (i *Item) Show() error {").unwrap();
+        let mut go_colors = Vec::new();
+        for span in &go[0] {
+            go_colors.push((span.content.to_string(), span.style.fg));
+        }
+        assert!(go_colors.contains(&("func".into(), Some(KEYWORD))));
+        assert!(go_colors.contains(&("Item".into(), Some(TYPE))));
+        assert!(go_colors.contains(&("Show".into(), Some(FUNCTION))));
+        assert!(go_colors.contains(&("error".into(), Some(TYPE))));
     }
 
     #[test]
@@ -252,12 +331,8 @@ mod tests {
         for (spans, line) in result.iter().zip(text.lines()) {
             assert_eq!(body(spans), line);
         }
-        assert!(result[1]
-            .iter()
-            .all(|span| span.style.fg == Some(Color::DarkGray)));
-        assert!(result[3]
-            .iter()
-            .any(|span| span.style.fg == Some(Color::Magenta)));
+        assert!(result[1].iter().all(|span| span.style.fg == Some(COMMENT)));
+        assert!(result[3].iter().any(|span| span.style.fg == Some(KEYWORD)));
         assert_eq!(source("a.txt", text), None);
         assert_eq!(source("a.rs", &"x".repeat(MAX_LINE + 1)), None);
         assert_eq!(source("a.rs", &"x\n".repeat(MAX_SOURCE)), None);
@@ -347,22 +422,22 @@ mod tests {
             .as_ref()
             .unwrap()
             .iter()
-            .all(|span| span.style.fg == Some(Color::DarkGray)));
+            .all(|span| span.style.fg == Some(COMMENT)));
         assert!(result[2]
             .as_ref()
             .unwrap()
             .iter()
-            .all(|span| span.style.fg == Some(Color::Green)));
+            .all(|span| span.style.fg == Some(STRING)));
         assert!(result[3]
             .as_ref()
             .unwrap()
             .iter()
-            .all(|span| span.style.fg == Some(Color::Green)));
+            .all(|span| span.style.fg == Some(STRING)));
         assert!(result[4]
             .as_ref()
             .unwrap()
             .iter()
-            .any(|span| span.style.fg == Some(Color::Magenta)));
+            .any(|span| span.style.fg == Some(KEYWORD)));
         for (spans, line) in result.iter().zip(&file.lines) {
             if let Some(spans) = spans {
                 assert_eq!(body(spans), line.text);

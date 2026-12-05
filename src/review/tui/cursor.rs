@@ -81,6 +81,14 @@ impl Rows<'_> {
 }
 
 impl CodeCursor {
+    /// 指定した行の先頭にカーソルを置く。
+    pub(super) fn at_row(row: usize) -> Self {
+        Self {
+            position: Some(Position { row, byte: 0 }),
+            ..Default::default()
+        }
+    }
+
     pub(super) fn cancel_pending(&mut self) {
         self.pending_g = false;
         self.pending_inner = false;
@@ -466,6 +474,18 @@ impl App {
         self.put_cursor(cursor);
     }
 
+    /// Cmd+B: カーソル上の名前の定義へ移る。定義そのものの上なら使用箇所を出す。
+    pub(super) fn jump_from_cursor(&mut self) {
+        let position = match &self.overlay {
+            Overlay::None if self.focus == Focus::Diff => self.cursor.position,
+            Overlay::Source(source) => source.cursor.position,
+            _ => None,
+        };
+        if let Some(p) = position {
+            self.search_symbol_at(p.row, p.byte, SymbolMode::Definitions, true);
+        }
+    }
+
     pub(super) fn code_cursor_key(&mut self, key: KeyEvent) -> bool {
         if self.focus != Focus::Diff || !matches!(self.overlay, Overlay::None | Overlay::Source(_))
         {
@@ -481,6 +501,14 @@ impl App {
         }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if control {
+            if let KeyCode::Char(direction @ ('h' | 'l')) = key.code {
+                let edge = if direction == 'h' { '0' } else { '$' };
+                cursor.cancel_pending();
+                cursor.line_edge(&self.cursor_rows(), edge);
+                self.reveal_code_cursor(&cursor);
+                self.put_cursor(cursor);
+                return true;
+            }
             let steps = match key.code {
                 KeyCode::Char('j' | 'k') => 20,
                 KeyCode::Char('d' | 'u') => self.cursor_height().max(2) / 2,
@@ -565,10 +593,16 @@ impl App {
             }
             return true;
         }
-        if std::mem::take(&mut cursor.pending_z) && matches!(key.code, KeyCode::Char('e' | 'E')) {
-            self.put_cursor(cursor);
-            self.expand_visible_gap(key.code == KeyCode::Char('E'));
-            return true;
+        if std::mem::take(&mut cursor.pending_z) {
+            if let KeyCode::Char(command @ ('e' | 'E' | 'a' | 'c' | 'o' | 'M' | 'R')) = key.code {
+                self.put_cursor(cursor);
+                if matches!(command, 'e' | 'E') {
+                    self.toggle_gap_above_cursor(command == 'E');
+                } else {
+                    self.fold_command(command);
+                }
+                return true;
+            }
         }
         if let KeyCode::Char(c @ '0'..='9') = key.code {
             if c != '0' || cursor.count > 0 {
@@ -656,6 +690,17 @@ impl App {
                         cursor.word_motion(&self.cursor_rows(), c);
                     }
                     if cursor.position == previous {
+                        if self.combined() && matches!(self.overlay, Overlay::None)
+                            && matches!(c, 'j' | 'k') && cursor.anchor.is_none() {
+                            let files = self.visible();
+                            let next = self.selected.checked_add_signed(if c == 'j' { 1 } else { -1 });
+                            if let Some(index) = next.and_then(|i| files.get(i)) {
+                                self.select_page_file(*index);
+                                cursor = Default::default();
+                                cursor.goto_line(&self.cursor_rows(), None, c == 'k');
+                                continue;
+                            }
+                        }
                         break;
                     }
                 }
@@ -1000,6 +1045,15 @@ mod tests {
     }
 
     #[test]
+    fn control_h_and_l_jump_to_the_edges_of_the_current_line() {
+        let (_fixture, mut app) = source_app("  abc日本");
+        for (key, byte) in [('l', "  abc日".len()), ('h', 0)] {
+            app.key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL));
+            assert_eq!(source_position(&app), Position { row: 0, byte });
+        }
+    }
+
+    #[test]
     fn control_j_and_k_move_the_cursor_and_view_twenty_lines_in_diff_and_source() {
         let text = (1..=45)
             .map(|n| format!("line_{n}"))
@@ -1104,14 +1158,14 @@ mod tests {
     }
 
     #[test]
-    fn mouse_controls_and_control_p_do_not_become_vim_motions() {
+    fn compare_and_control_p_do_not_become_vim_motions() {
         let (_fixture, mut app) = super::super::tests::app();
         app.focus = Focus::Diff;
-        app.activate_mouse_control(MouseAction::Compare);
+        super::super::tests::press(&mut app, KeyCode::Char('C'));
         assert!(matches!(app.overlay, Overlay::Branches(_)));
         app.overlay = Overlay::None;
         app.focus = Focus::Diff;
-        app.activate_mouse_control(MouseAction::AllFiles);
+        app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
         assert!(matches!(app.overlay, Overlay::AllFiles(_)));
         let (_fixture, mut app) = source_app("one two");
         app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));

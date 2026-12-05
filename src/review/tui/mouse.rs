@@ -274,6 +274,23 @@ impl App {
     }
 
     pub(super) fn click_symbol(&mut self, row: usize, byte: usize, usages: bool) -> bool {
+        let mode = if usages {
+            SymbolMode::Usages
+        } else {
+            SymbolMode::Definitions
+        };
+        self.search_symbol_at(row, byte, mode, false)
+    }
+
+    /// row 行目の byte の位置にある名前を探す。jump が true なら Cmd+B と同じく、
+    /// 定義の上では使用箇所に切り替え、結果が 1 件ならそのまま開く。
+    pub(super) fn search_symbol_at(
+        &mut self,
+        row: usize,
+        byte: usize,
+        mode: SymbolMode,
+        jump: bool,
+    ) -> bool {
         let target = match &self.overlay {
             Overlay::None => {
                 let Some(index) = self.current() else {
@@ -286,29 +303,33 @@ impl App {
                 if line.kind == LineKind::Header {
                     return false;
                 }
-                let (commit, path) = if line.kind == LineKind::Removed {
-                    (self.comparison.merge_base.as_str(), file.old_path.as_str())
+                let (commit, path, number) = if line.kind == LineKind::Removed {
+                    let path = file.old_path.as_str();
+                    (self.comparison.merge_base.as_str(), path, line.old_line)
                 } else {
-                    (self.comparison.head_commit.as_str(), file.new_path.as_str())
+                    let path = file.new_path.as_str();
+                    (self.comparison.head_commit.as_str(), path, line.new_line)
                 };
-                (commit.to_owned(), path.to_owned(), clean(&line.text))
+                let text = clean(&line.text);
+                (commit.to_owned(), path.to_owned(), text, number)
             }
             Overlay::Source(source) => {
                 let Some(text) = source.lines.get(row) else {
                     return false;
                 };
-                (source.commit.clone(), source.path.clone(), text.clone())
+                let number = Some(row as u32 + 1);
+                (source.commit.clone(), source.path.clone(), text.clone(), number)
             }
             Overlay::SymbolPicker(picker) => {
                 let Some(line) = picker.lines.get(row) else {
                     return false;
                 };
                 let (commit, path) = picker.snapshot_for_row(row);
-                (commit.to_owned(), path.to_owned(), line.text.clone())
+                (commit.to_owned(), path.to_owned(), line.text.clone(), None)
             }
             _ => return false,
         };
-        let (commit, path, text) = target;
+        let (commit, path, text, number) = target;
         let Some(range) = crate::review::symbols::pickable_identifiers(&text, &path)
             .into_iter()
             .find(|range| range.contains(&byte))
@@ -321,17 +342,11 @@ impl App {
             Overlay::SymbolPicker(mut picker) => picker.origin.take(),
             _ => None,
         };
-        self.search_symbol(
-            commit,
-            path,
-            name,
-            if usages {
-                SymbolMode::Usages
-            } else {
-                SymbolMode::Definitions
-            },
-            origin,
-        );
+        let jump_path = path.clone();
+        self.search_symbol(commit, path, name, mode, origin);
+        if let (true, Some(number), Overlay::Symbols(search)) = (jump, number, &mut self.overlay) {
+            search.set_jump_from(jump_path, number);
+        }
         true
     }
 }
@@ -475,7 +490,7 @@ mod tests {
             .mouse_targets
             .borrow()
             .iter()
-            .find(|(_, action)| *action == MouseAction::Key(KeyCode::Esc))
+            .find(|(_, action)| *action == MouseAction::CloseHelp)
             .unwrap()
             .0;
         let click = |kind| MouseEvent {

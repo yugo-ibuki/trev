@@ -419,7 +419,7 @@ impl App {
                 let (depth, label) = match row {
                     TreeRow::Dir { depth, key, label } => (
                         *depth,
-                        format!(
+                        Span::raw(format!(
                             "{} {}/",
                             if browser.collapsed.contains(key) {
                                 "▸"
@@ -427,21 +427,24 @@ impl App {
                                 "▾"
                             },
                             clean(label)
-                        ),
+                        )),
                     ),
-                    TreeRow::File { depth, index } => (
-                        *depth,
-                        if browser.query.is_empty() {
-                            clean(browser.paths[*index].rsplit('/').next().unwrap_or_default())
+                    TreeRow::File { depth, index } => {
+                        let path = &browser.paths[*index];
+                        let text = if browser.query.is_empty() {
+                            clean(path.rsplit('/').next().unwrap_or_default())
                         } else {
-                            clean(&browser.paths[*index])
-                        },
-                    ),
+                            clean(path)
+                        };
+                        // ファイル名は種類（コード・テスト・ドキュメント）で色を分ける
+                        let style = super::file_kind::file_name_style(path);
+                        (*depth, Span::styled(text, style))
+                    }
                 };
                 let indent = depth
                     .saturating_mul(2)
                     .min(usize::from(inner.width.saturating_sub(10)));
-                ListItem::new(format!("{}{label}", " ".repeat(indent)))
+                ListItem::new(Line::from(vec![Span::raw(" ".repeat(indent)), label]))
             })
             .collect();
         if matches!(self.overlay, Overlay::None) || self.inline_code() {
@@ -506,7 +509,7 @@ mod tests {
             .filter(|c| !c.is_whitespace())
             .collect();
         assert!(text.contains("[差分]"));
-        app.activate_mouse_control(MouseAction::ToggleFileBrowser);
+        press(&mut app, KeyCode::Char('f'));
         assert!(!app.file_browser.active);
         assert!(matches!(app.overlay, Overlay::None));
         press(&mut app, KeyCode::Char('f'));

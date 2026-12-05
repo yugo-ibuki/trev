@@ -985,7 +985,8 @@ mod tests {
             panic!()
         };
         assert_eq!(source.matched, 2);
-        assert_eq!(source.offset, 2);
+        assert_eq!(source.offset, 0);
+        assert_eq!(source.cursor.position.map(|p| p.row), Some(2));
         press(&mut app, KeyCode::Char('q'));
         let Overlay::AllFiles(state) = &app.overlay else {
             panic!()
@@ -1102,7 +1103,7 @@ mod tests {
                 panic!()
             };
             assert_eq!(source.path, "unchanged.rs");
-            assert_eq!((source.offset, source.horizontal), (1, 7));
+            assert_eq!((source.offset, source.horizontal), (0, 7));
             assert_eq!(
                 source.cursor.position,
                 Some(cursor::Position { row: 1, byte: 2 })

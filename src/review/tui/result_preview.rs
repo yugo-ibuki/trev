@@ -25,12 +25,25 @@ impl Target {
     }
 }
 
-type Lines = std::result::Result<Vec<String>, String>;
+type PreviewLines = Vec<Line<'static>>;
+type Lines = std::result::Result<PreviewLines, String>;
+
+fn preview_lines(path: &str, text: &str) -> PreviewLines {
+    let colors = highlight::source(path, text);
+    text.lines()
+        .enumerate()
+        .map(|(row, raw)| {
+            let text = clean(raw);
+            let spans = colors.as_ref().and_then(|lines| lines.get(row));
+            code_line(&text, spans, Style::default())
+        })
+        .collect()
+}
 
 #[derive(Default)]
 pub(super) struct Preview {
     cache: VecDeque<(BlobKey, Lines)>,
-    job: Option<(BlobKey, Job<Vec<String>>)>,
+    job: Option<(BlobKey, Job<PreviewLines>)>,
 }
 
 impl Preview {
@@ -82,7 +95,7 @@ impl App {
                 let _ = tx.send(
                     repository
                         .file_text(&worker_key.commit, &worker_key.path)
-                        .map(|text| text.lines().map(clean).collect())
+                        .map(|text| preview_lines(&worker_key.path, &text))
                         .map_err(|error| format!("{error:#}")),
                 );
             });
@@ -90,6 +103,55 @@ impl App {
             changed = true;
         }
         changed
+    }
+
+    /// 現在の比較に対応する側のパス・行番号で照合する。構文色と選択行の目印は残す。
+    pub(super) fn paint_source_changes(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        commit: &str,
+        path: &str,
+        offset: usize,
+        rows: &mut [Line<'_>],
+    ) {
+        let head = commit == self.comparison.head_commit;
+        if !head && commit != self.comparison.merge_base {
+            return;
+        }
+        let Some(file) = self.comparison.files.iter().find(|f| {
+            if head {
+                f.new_path == path && f.status != 'D'
+            } else {
+                f.old_path == path && f.status != 'A'
+            }
+        }) else {
+            return;
+        };
+        let (kind, color) = if head {
+            (LineKind::Added, intraline::ADDED_LINE)
+        } else {
+            (LineKind::Removed, intraline::REMOVED_LINE)
+        };
+        let background = Style::default().bg(color);
+        for change in &file.lines {
+            if change.kind != kind {
+                continue;
+            }
+            let number = if head {
+                change.new_line
+            } else {
+                change.old_line
+            };
+            let Some(y) = number.and_then(|n| (n as usize).checked_sub(offset + 1)) else {
+                continue;
+            };
+            if let Some(row) = rows.get_mut(y) {
+                row.style = row.style.patch(background);
+                let band = Rect::new(area.x, area.y + y as u16, area.width, 1);
+                frame.buffer_mut().set_style(band, background);
+            }
+        }
     }
 
     /// Leave room for the result list on short terminals; omit the panel until a result exists.
@@ -118,10 +180,17 @@ impl App {
                 if lines.is_empty() || target.line == 0 || target.line as usize > lines.len() {
                     frame.render_widget(Paragraph::new("該当行のコードはありません"), inner);
                 } else {
-                    frame.render_widget(
-                        Paragraph::new(excerpt(lines, target.line, inner.height as usize)),
+                    let start = excerpt_start(lines.len(), target.line, inner.height as usize);
+                    let mut rows = excerpt(lines, target.line, inner.height as usize);
+                    self.paint_source_changes(
+                        frame,
                         inner,
+                        &target.key.commit,
+                        &target.key.path,
+                        start,
+                        &mut rows,
                     );
+                    frame.render_widget(Paragraph::new(rows), inner);
                 }
             }
             Some(Err(error)) => frame.render_widget(
@@ -145,30 +214,31 @@ fn preview_regions(area: Rect, modal_height: u16) -> Option<(Rect, Rect)> {
     Some((regions[0], regions[1]))
 }
 
-fn excerpt(lines: &[String], line: u32, height: usize) -> Vec<Line<'static>> {
+fn excerpt_start(len: usize, line: u32, height: usize) -> usize {
     let selected = line.saturating_sub(1) as usize;
-    let start = selected
+    selected
         .saturating_sub(height / 2)
-        .min(lines.len().saturating_sub(height));
+        .min(len.saturating_sub(height))
+}
+
+fn excerpt(lines: &[Line<'static>], line: u32, height: usize) -> Vec<Line<'static>> {
+    let selected = line.saturating_sub(1) as usize;
+    let start = excerpt_start(lines.len(), line, height);
     lines
         .iter()
         .enumerate()
         .skip(start)
         .take(height)
         .map(|(row, text)| {
-            Line::styled(
-                format!(
-                    "{} {:>5}  {}",
-                    if row == selected { "▶" } else { " " },
-                    row + 1,
-                    text
-                ),
-                if row == selected {
-                    selected_style()
-                } else {
-                    Style::default()
-                },
-            )
+            let (marker, style) = if row == selected {
+                ("▶", selected_style())
+            } else {
+                (" ", Style::default())
+            };
+            let mut line = text.clone();
+            let number = Span::styled(format!("{marker} {:>5}  ", row + 1), style);
+            line.spans.insert(0, number);
+            line
         })
         .collect()
 }
@@ -179,13 +249,55 @@ mod tests {
 
     #[test]
     fn excerpt_uses_real_numbers_and_current_line() {
-        let lines = (1..=12).map(|i| format!("code{i}")).collect::<Vec<_>>();
+        let lines = (1..=12)
+            .map(|i| Line::raw(format!("code{i}")))
+            .collect::<Vec<_>>();
         let rows = excerpt(&lines, 8, 5);
         assert_eq!(rows[0].to_string(), "      6  code6");
         assert_eq!(rows[2].to_string(), "▶     8  code8");
-        assert_eq!(rows[2].style, selected_style());
+        assert_eq!(rows[2].spans[0].style, selected_style());
         assert_eq!(excerpt(&lines, 1, 5)[0].to_string(), "▶     1  code1");
         assert_eq!(excerpt(&lines, 12, 5)[4].to_string(), "▶    12  code12");
+    }
+
+    #[test]
+    fn selected_code_keeps_its_syntax_colors() {
+        let lines = preview_lines("lib.rs", "fn main() {}");
+        let rows = excerpt(&lines, 1, 1);
+        assert_eq!(rows[0].spans[0].style, selected_style());
+        assert!(rows[0]
+            .spans
+            .iter()
+            .any(|s| s.content == "fn" && s.style.fg == Some(highlight::KEYWORD)));
+    }
+
+    #[test]
+    fn changed_source_rows_use_the_snapshot_path_and_keep_syntax_and_gutter() {
+        use ratatui::backend::TestBackend;
+        let (_fixture, mut app) = super::super::tests::app();
+        app.comparison.files[0].old_path = "old.rs".into();
+        for (commit, path, expected) in [
+            ("headcommit", "a.rs", intraline::ADDED_LINE),
+            ("basecommit", "old.rs", intraline::REMOVED_LINE),
+            ("basecommit", "a.rs", Color::Reset),
+            ("unrelated", "a.rs", Color::Reset),
+        ] {
+            let mut rows = excerpt(&preview_lines("a.rs", "fn a() {}\n// context"), 1, 2);
+            let mut terminal = Terminal::new(TestBackend::new(40, 2)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    app.paint_source_changes(frame, area, commit, path, 11, &mut rows);
+                    frame.render_widget(Paragraph::new(rows.clone()), area);
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(9, 0)].fg, highlight::KEYWORD);
+            assert_eq!(buffer[(9, 0)].bg, expected);
+            assert_eq!(buffer[(39, 0)].bg, expected);
+            assert_eq!(buffer[(0, 0)].bg, selected_style().bg.unwrap());
+            assert_eq!(buffer[(39, 1)].bg, Color::Reset);
+        }
     }
 
     #[test]
@@ -215,13 +327,15 @@ mod tests {
 
     #[test]
     fn excerpt_fills_tall_preview_and_keeps_selected_line_visible() {
-        let lines = (1..=40).map(|i| format!("code{i}")).collect::<Vec<_>>();
+        let lines = (1..=40)
+            .map(|i| Line::raw(format!("code{i}")))
+            .collect::<Vec<_>>();
         for selected in [1, 20, 40] {
             let rows = excerpt(&lines, selected, 18);
             assert_eq!(rows.len(), 18);
             assert!(rows.iter().any(|row| {
                 row.to_string() == format!("▶ {:>5}  code{}", selected, selected)
-                    && row.style == selected_style()
+                    && row.spans[0].style == selected_style()
             }));
         }
     }
@@ -355,7 +469,7 @@ mod tests {
         for i in 0..6 {
             let (tx, rx) = mpsc::channel();
             preview.job = Some((Target::new(&i.to_string(), "a.rs", 1).key, rx));
-            tx.send(Ok(vec![format!("code{i}")])).unwrap();
+            tx.send(Ok(vec![Line::raw(format!("code{i}"))])).unwrap();
             assert!(preview.poll());
         }
         assert_eq!(preview.cache.len(), 4);
@@ -369,7 +483,7 @@ mod tests {
                 .unwrap()
                 .as_ref()
                 .unwrap(),
-            &["code5"]
+            &[Line::raw("code5")]
         );
     }
 }

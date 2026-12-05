@@ -112,7 +112,11 @@ use file_tree::Row as TreeRow;
 mod blame;
 mod context;
 mod cursor;
+mod file_kind;
+mod fold;
 mod help;
+mod intraline;
+mod minimap;
 mod mouse;
 mod mouse_ui;
 use mouse_ui::MouseAction;
@@ -141,6 +145,9 @@ struct Source {
     cursor: cursor::CodeCursor,
 }
 
+/// ソースを開いたとき、目的の行の上に残す行数（周りのコードも見えるようにする）
+const SOURCE_CONTEXT_ABOVE: usize = 5;
+
 impl Source {
     fn new(commit: String, path: String, line: u32, text: String) -> Self {
         let lines: Vec<String> = text.lines().map(clean).collect();
@@ -164,12 +171,12 @@ impl Source {
             from_diff: false,
             path,
             lines,
-            offset: matched,
+            offset: matched.saturating_sub(SOURCE_CONTEXT_ABOVE),
             matched,
             horizontal: 0,
             colors: None,
             colors_job,
-            cursor: Default::default(),
+            cursor: cursor::CodeCursor::at_row(matched),
         }
     }
 
@@ -189,6 +196,8 @@ enum Overlay {
     None,
     Help(u16),
     Search(String),
+    /// Vim と同じ `:` のコマンド入力（`:q` で終了）
+    Command(String),
     Branches(Picker),
     References { tab: usize, selected: usize },
     Source(Source),
@@ -255,6 +264,17 @@ struct App {
     mouse_panes: [Rect; 2],
     file_pane_percent: u16,
     exit_requested: bool,
+    // 未コミットのみを表示する前の base / head。戻るときに使う。
+    worktree_return: Option<(String, String)>,
+    // 右ペインで Esc を 1 回押した状態。もう一度 Esc を押すとファイル一覧へ戻る
+    esc_armed: bool,
+    // 操作ヘルプの検索語と、入力中かどうか
+    help_query: String,
+    help_caret: SearchCaret,
+    help_editing: bool,
+    // 変更ファイルをツリーではなく、フルパスの羅列で表示する
+    flat_files: bool,
+    combined_diff: bool,
 }
 
 pub(super) fn run(
@@ -305,6 +325,13 @@ pub(super) fn run(
         mouse_panes: Default::default(),
         file_pane_percent: DEFAULT_FILE_PANE_PERCENT,
         exit_requested: false,
+        worktree_return: None,
+        esc_armed: false,
+        help_query: String::new(),
+        help_caret: SearchCaret::default(),
+        help_editing: false,
+        flat_files: false,
+        combined_diff: false,
     };
     app.select_first_tree_file();
     let mut screen = Screen::enter()?;
@@ -517,6 +544,44 @@ impl App {
         self.cursor = Default::default();
     }
 
+    fn apply_comparison(&mut self, comparison: Comparison) {
+        self.comparison = comparison;
+        self.colors.clear();
+        self.select_first_tree_file();
+        self.reset_position();
+        self.refresh_file_browser();
+    }
+
+    /// HEAD と作業ツリーの差分（未コミットのみ）と、元の比較を切り替える。
+    fn toggle_worktree(&mut self) {
+        let result = match &self.worktree_return {
+            Some((base, head)) => self.repository.compare(base, head),
+            None => self.repository.compare_worktree("HEAD"),
+        };
+        match result {
+            Ok(comparison) => {
+                self.worktree_return = if self.worktree_return.is_some() {
+                    None
+                } else {
+                    let base = self.comparison.base.clone();
+                    let head = self.comparison.head.clone();
+                    Some((base, head))
+                };
+                self.overlay = Overlay::None;
+                self.apply_comparison(comparison);
+            }
+            Err(error) => self.error = Some(format!("比較を切り替えられません: {error:#}")),
+        }
+    }
+
+    fn head_label(&self) -> String {
+        if self.comparison.worktree {
+            "作業ツリー（未コミット）".into()
+        } else {
+            short_ref(&self.comparison.head)
+        }
+    }
+
     fn move_file(&mut self, delta: isize) {
         let order: Vec<usize> = self
             .tree_rows(&HashSet::new())
@@ -551,52 +616,52 @@ impl App {
             self.error = Some("検索語が空です。/ で入力してください".into());
             return;
         }
-        let lines = &self.display_file(index).lines;
-        let matches: Vec<usize> = lines
-            .iter()
-            .enumerate()
-            .filter(|(_, line)| {
-                line.kind != LineKind::Header && clean(&line.text).contains(&self.query)
-            })
-            .map(|(index, _)| index)
-            .collect();
-        let found = if backwards {
-            matches
-                .iter()
-                .rev()
-                .find(|&&line| line < self.diff_offset)
-                .or_else(|| matches.last())
-        } else {
-            matches
-                .iter()
-                .find(|&&line| {
-                    line > self.diff_offset || (include_current && line == self.diff_offset)
-                })
-                .or_else(|| matches.first())
-        };
-        if let Some(&offset) = found {
-            self.diff_offset = offset;
+        let files = if self.combined() { self.visible() } else { vec![index] };
+        let heading = usize::from(self.combined() && self.diff_offset == 0);
+        let height = self.page_height.saturating_sub(heading).max(1);
+        let visible = self.diff_offset..self.diff_offset.saturating_add(height);
+        let start = self.cursor.position
+            .map(|p| p.row)
+            .filter(|row| visible.contains(row))
+            .unwrap_or(self.diff_offset);
+        let current = files.iter().position(|&file| file == index).unwrap();
+        for step in 0..=files.len() {
+            let position = if backwards {
+                (current + files.len() - step) % files.len()
+            } else {
+                (current + step) % files.len()
+            };
+            let file = files[position];
+            let boundary = if step == 0 {
+                Some((start, include_current))
+            } else {
+                None
+            };
+            let Some((offset, expanded)) = self.find_context_match(file, backwards, boundary) else {
+                continue;
+            };
+            if file != index {
+                self.select_page_file(file);
+            }
+            let lines = &self.display_file(file).lines;
+            let text = clean(&lines[offset].text);
+            if expanded || file != index || !visible.contains(&offset) {
+                let last_page = lines.len().saturating_sub(height);
+                self.diff_offset = offset.saturating_sub(height / 2).min(last_page);
+            }
             self.horizontal = 0;
-            let text = clean(&self.display_file(index).lines[offset].text);
             self.cursor = Default::default();
             self.cursor.position = Some(cursor::Position {
                 row: offset,
                 byte: text.find(&self.query).unwrap_or(0),
             });
-        } else {
-            self.error = Some(format!("「{}」は見つかりません", self.query));
+            return;
         }
+        self.error = Some(format!("「{}」は見つかりません", self.query));
     }
 
     fn inline_code(&self) -> bool {
-        match &self.overlay {
-            Overlay::Source(source) => source.symbols.is_none(),
-            Overlay::SymbolPicker(picker) => picker
-                .origin
-                .as_ref()
-                .is_none_or(|source| source.symbols.is_none()),
-            _ => false,
-        }
+        matches!(self.overlay, Overlay::Source(_) | Overlay::SymbolPicker(_))
     }
 
     fn key(&mut self, key: KeyEvent) -> bool {
@@ -613,6 +678,19 @@ impl App {
             return true;
         }
         self.error = None;
+        if key.code != KeyCode::Esc {
+            self.esc_armed = false;
+        } else if self.focus == Focus::Diff && matches!(self.overlay, Overlay::None) {
+            // 差分では、1 回目の Esc で検索や選択などを解除し、続けてもう一度押したときだけ一覧へ戻る
+            if std::mem::take(&mut self.esc_armed) {
+                self.focus = Focus::Files;
+            } else {
+                self.code_cursor_key(key);
+                self.query.clear();
+                self.esc_armed = true;
+            }
+            return false;
+        }
         if key.modifiers == KeyModifiers::ALT && self.can_resize_panes() {
             match key.code {
                 KeyCode::Left | KeyCode::Right => {
@@ -631,6 +709,11 @@ impl App {
             self.command_copy_selection(copy);
             return false;
         }
+        // JetBrains と同じく Cmd+B で定義へ移る（定義の上なら使用箇所を出す）
+        if key.code == KeyCode::Char('b') && key.modifiers == KeyModifiers::SUPER {
+            self.jump_from_cursor();
+            return false;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('p') {
             self.open_all_files();
             return false;
@@ -645,6 +728,10 @@ impl App {
             }
             if key.code == KeyCode::Char('p') {
                 self.start_path_filter();
+                return false;
+            }
+            if key.code == KeyCode::Char('t') && !self.file_browser.active {
+                self.toggle_flat_files();
                 return false;
             }
             if self.file_browser.active && self.file_browser_key(key.code) {
@@ -684,7 +771,32 @@ impl App {
             Overlay::SymbolPicker(picker) => self.symbol_picker_key(key, picker),
             Overlay::Symbols(search) => self.symbols_key(key, search),
             Overlay::Help(mut offset) => {
+                if self.help_editing {
+                    match key.code {
+                        KeyCode::Esc => {
+                            self.help_editing = false;
+                            self.help_query.clear();
+                        }
+                        KeyCode::Enter => self.help_editing = false,
+                        _ => {
+                            if self.help_caret.edit(&mut self.help_query, key, 256) {
+                                offset = 0;
+                            }
+                        }
+                    }
+                    self.overlay = Overlay::Help(offset);
+                    return false;
+                }
                 match key.code {
+                    KeyCode::Char('/') => {
+                        self.help_editing = true;
+                        self.help_caret = SearchCaret::default();
+                    }
+                    // 検索中の 1 回目の Esc は検索の解除だけにする
+                    KeyCode::Esc if !self.help_query.is_empty() => {
+                        self.help_query.clear();
+                        offset = 0;
+                    }
                     KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => return false,
                     KeyCode::Up | KeyCode::Char('k') => offset = offset.saturating_sub(1),
                     KeyCode::Down | KeyCode::Char('j') => {
@@ -716,6 +828,28 @@ impl App {
                 }
                 self.overlay = Overlay::Search(input);
             }
+            Overlay::Command(mut input) => {
+                match key.code {
+                    KeyCode::Esc => return false,
+                    KeyCode::Backspace if input.is_empty() => return false,
+                    KeyCode::Backspace => {
+                        input.pop();
+                    }
+                    KeyCode::Enter => {
+                        let command = input.trim();
+                        if matches!(command, "q" | "q!" | "qa" | "qa!" | "wq" | "x" | "quit") {
+                            return true;
+                        }
+                        if !command.is_empty() {
+                            self.error = Some(format!("不明なコマンドです: :{}", clean(command)));
+                        }
+                        return false;
+                    }
+                    KeyCode::Char(c) => input.push(c),
+                    _ => {}
+                }
+                self.overlay = Overlay::Command(input);
+            }
             Overlay::Branches(mut picker) => {
                 let count = matching_refs(&self.refs, &picker.query).len();
                 match key.code {
@@ -729,18 +863,21 @@ impl App {
                         if let Some(choice) =
                             matching_refs(&self.refs, &picker.query).get(picker.selected)
                         {
-                            let (base, head) = if picker.target == 0 {
-                                (choice.revision.as_str(), self.comparison.head.as_str())
+                            let result = if picker.target == 0 && self.comparison.worktree {
+                                self.repository.compare_worktree(&choice.revision)
+                            } else if picker.target == 0 {
+                                let head = self.comparison.head.as_str();
+                                self.repository.compare(&choice.revision, head)
                             } else {
-                                (self.comparison.base.as_str(), choice.revision.as_str())
+                                let base = self.comparison.base.as_str();
+                                self.repository.compare(base, &choice.revision)
                             };
-                            match self.repository.compare(base, head) {
+                            match result {
                                 Ok(comparison) => {
-                                    self.comparison = comparison;
-                                    self.colors.clear();
-                                    self.select_first_tree_file();
-                                    self.reset_position();
-                                    self.refresh_file_browser();
+                                    if !comparison.worktree {
+                                        self.worktree_return = None;
+                                    }
+                                    self.apply_comparison(comparison);
                                     return false;
                                 }
                                 Err(error) => {
@@ -819,6 +956,10 @@ impl App {
                         self.open_source_symbols(source, SymbolMode::Usages);
                         return false;
                     }
+                    KeyCode::Char('n' | 'N') if source.symbols.is_some() => {
+                        self.step_symbol_result(source, key.code == KeyCode::Char('N'));
+                        return false;
+                    }
                     KeyCode::Char('A') if source.from_diff => {
                         self.focus = Focus::Diff;
                         return false;
@@ -829,8 +970,14 @@ impl App {
                                 self.overlay = Overlay::Source(source);
                             }
                             self.focus = Focus::Files;
-                        } else if let Some(search) = source.symbols.take() {
-                            self.overlay = Overlay::Symbols(search);
+                        } else if let Some(mut search) = source.symbols.take() {
+                            if key.code == KeyCode::Esc {
+                                if let Some(origin) = search.origin.take() {
+                                    self.overlay = Overlay::Source(*origin);
+                                }
+                            } else {
+                                self.overlay = Overlay::Symbols(search);
+                            }
                         } else if let Some(search) = source.all_files.take() {
                             if key.code == KeyCode::Esc {
                                 self.restore_all_files_origin(search);
@@ -879,13 +1026,24 @@ impl App {
             KeyCode::Char('E') => self.expand_visible_gap(true),
             KeyCode::Char('a') => self.toggle_full_file(),
             KeyCode::Char('A') => self.open_head_source(),
+            KeyCode::Char('D') if !self.file_browser.active => self.combined_diff = !self.combined_diff,
+            KeyCode::Down | KeyCode::Up | KeyCode::PageDown | KeyCode::PageUp
+                if self.focus == Focus::Diff && self.combined() => {
+                    let steps = if matches!(key.code, KeyCode::PageDown | KeyCode::PageUp) { self.page_height } else { 1 };
+                    self.scroll_combined(matches!(key.code, KeyCode::Up | KeyCode::PageUp), steps);
+                }
             KeyCode::Char('d') => self.open_diff_symbols(SymbolMode::Definitions),
             KeyCode::Char('R') => self.open_diff_symbols(SymbolMode::Usages),
             KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.open_all_files()
             }
-            KeyCode::Char('q') => return true,
-            KeyCode::Char('?') => self.overlay = Overlay::Help(0),
+            // q は w などの近くにあり誤って押しやすいので、終了には使わない。Vim と同じく :q で終了する
+            KeyCode::Char(':') => self.overlay = Overlay::Command(String::new()),
+            KeyCode::Char('?') => {
+                self.help_query.clear();
+                self.help_editing = false;
+                self.overlay = Overlay::Help(0);
+            }
             KeyCode::Esc => self.focus = Focus::Files,
             KeyCode::Tab | KeyCode::BackTab => {
                 self.focus = if self.focus == Focus::Files {
@@ -903,6 +1061,7 @@ impl App {
                     selected: 0,
                 });
             }
+            KeyCode::Char('w') => self.toggle_worktree(),
             KeyCode::Char('r') => {
                 self.start_index();
                 self.overlay = Overlay::References {
@@ -1028,10 +1187,22 @@ impl App {
             .iter()
             .filter(|file| self.viewed.is_viewed(&self.comparison, file))
             .count();
-        let title = format!(
-            "base: {} → head: {}\n確認 {}/{}{}",
-            short_ref(&self.comparison.base),
-            short_ref(&self.comparison.head),
+        let (label, color) = if self.comparison.worktree {
+            (" 未コミット差分 ", Color::Yellow)
+        } else {
+            (" ブランチ差分 ", Color::Cyan)
+        };
+        let badge = Style::default()
+            .fg(Color::Black)
+            .bg(color)
+            .add_modifier(Modifier::BOLD);
+        let comparison_line = Line::from(vec![
+            Span::raw(format!("base: {} ", short_ref(&self.comparison.base))),
+            Span::styled(label, badge),
+            Span::raw(format!(" → head: {}", self.head_label())),
+        ]);
+        let progress = format!(
+            "確認 {}/{}{}",
             viewed_count,
             self.comparison.files.len(),
             if self.only_unviewed && !self.file_browser.active {
@@ -1040,56 +1211,43 @@ impl App {
                 ""
             }
         );
+        let hints: &[(&str, &str)] = if self.file_browser.editing {
+            &[("絞り込みを確定", "Enter"), ("入力を消去", "Ctrl+U")]
+        } else {
+            match &self.overlay {
+                Overlay::None if self.focus == Focus::Files && self.file_browser.active => &[
+                    ("操作一覧", "?"), ("変更ファイルに戻る", "f"), ("パスで絞る", "p"), ("ファイル検索", "Ctrl+P"),
+                ],
+                Overlay::None if self.focus == Focus::Files => &[
+                    ("操作一覧", "?"), ("ブランチ差分／未コミット", "w"), ("全差分／1ファイル", "D"),
+                    ("パスで絞る", "p"), ("全ファイル", "f"), ("ツリー／一覧", "t"),
+                ],
+                Overlay::None => &[
+                    ("操作一覧", "?"), ("差分を検索", "/"), ("定義／使用箇所", "Cmd+B"),
+                    ("省略区間を開閉", "ze"), ("全体／差分", "a"), ("全差分／1ファイル", "D"),
+                ],
+                Overlay::Source(s) if s.symbols.is_some() => &[
+                    ("ジャンプ元に戻る", "Esc"), ("検索結果に戻る", "q"), ("次／前の結果", "n/N"),
+                ],
+                Overlay::Source(s) if s.from_diff => &[("差分に戻る", "A"), ("定義を探す", "gd"), ("使用箇所を探す", "gr")],
+                _ => &[],
+            }
+        };
+        let mut guide = Line::default();
+        for &(action, key) in hints {
+            let label = Span::raw(format!("{action}: "));
+            let binding = Span::styled(key, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD));
+            let spacing = if guide.spans.is_empty() { "" } else { "   " };
+            if guide.width() + spacing.len() + label.width() + binding.width() > usize::from(area.width) {
+                break;
+            }
+            guide.spans.extend([Span::raw(spacing), label, binding]);
+        }
         frame.render_widget(
-            Paragraph::new(title).style(Style::default().fg(Color::Cyan)),
+            Paragraph::new(vec![comparison_line, Line::raw(progress), guide])
+                .style(Style::default().fg(Color::Cyan)),
             sections[0],
         );
-        let head_source_open = matches!(&self.overlay, Overlay::Source(source) if source.from_diff);
-        if matches!(self.overlay, Overlay::None) || self.browser_source() || head_source_open {
-            let controls = Rect::new(sections[0].x, sections[0].y + 2, sections[0].width, 1)
-                .intersection(sections[0]);
-            let next_mode = if self.file_browser.active {
-                "差分のみ"
-            } else {
-                "全ファイル"
-            };
-            let mut buttons = if head_source_open {
-                vec![("差分に戻る", MouseAction::Key(KeyCode::Char('A')))]
-            } else {
-                vec![
-                    (next_mode, MouseAction::ToggleFileBrowser),
-                    ("パス絞り込み", MouseAction::PathFilter),
-                ]
-            };
-            if matches!(self.overlay, Overlay::None) {
-                if let Some(expanded) = self.current().and_then(|i| self.expanded_file(i)) {
-                    let label = if expanded.is_full() {
-                        "差分に戻る"
-                    } else {
-                        "全体を表示"
-                    };
-                    buttons.push((label, MouseAction::Key(KeyCode::Char('a'))));
-                }
-                if self.current().is_some_and(|i| self.comparison.files[i].status != 'D') {
-                    buttons.push(("ソースのみ", MouseAction::Key(KeyCode::Char('A'))));
-                }
-                buttons.extend([
-                    ("比較", MouseAction::Compare),
-                    ("参照", MouseAction::Key(KeyCode::Char('r'))),
-                    ("差分検索", MouseAction::Key(KeyCode::Char('/'))),
-                    (
-                        if self.history.enabled {
-                            "行の履歴:ON"
-                        } else {
-                            "行の履歴:OFF"
-                        },
-                        MouseAction::History,
-                    ),
-                ]);
-            }
-            buttons.push(("ファイル検索", MouseAction::AllFiles));
-            self.draw_click_buttons(frame, controls, &buttons);
-        }
         let panes = if area.width < 72 {
             Layout::default()
                 .direction(Direction::Vertical)
@@ -1116,10 +1274,12 @@ impl App {
             let (text, color) = self.error.as_ref().map_or_else(
                 || {
                     (
-                        if self.browser_loading_source() || self.head_source_job.is_some() {
+                        if self.esc_armed {
+                            "もう一度 Esc を押すとファイル一覧へ戻ります".into()
+                        } else if self.browser_loading_source() || self.head_source_job.is_some() {
                             "ソースを読み込み中…".into()
                         } else if matches!(self.overlay, Overlay::SymbolPicker(_)) {
-                            "↑↓ 行 / ←→ 名前 / Enter 定義 / R 使用箇所 / Esc 戻る".into()
+                            "j/k・↑↓ 行 / h/l・←→ 名前 / Enter 定義 / R 使用箇所 / Esc 戻る".into()
                         } else {
                             format!(
                                 "{}   検索={} 横位置={}",
@@ -1156,7 +1316,7 @@ impl App {
                     ("前の一致", MouseAction::Key(KeyCode::Char('N'))),
                     ("次の一致", MouseAction::Key(KeyCode::Char('n'))),
                     ("ヘルプ", MouseAction::Key(KeyCode::Char('?'))),
-                    ("終了", MouseAction::Key(KeyCode::Char('q'))),
+                    ("終了", MouseAction::Quit),
                 ],
             );
         }
@@ -1189,6 +1349,21 @@ impl App {
                     ],
                 );
             }
+            Overlay::Command(input) => {
+                // Vim と同じく、画面の最下行に入力欄を出す
+                let screen = frame.area();
+                let line = Rect::new(screen.x, screen.bottom().saturating_sub(1), screen.width, 1);
+                frame.render_widget(Clear, line);
+                draw_search_input(
+                    frame,
+                    line,
+                    ":",
+                    input,
+                    Some(SearchCaret::default()),
+                    "  Enter:実行（:q で終了） Esc:取り消し",
+                    Style::default(),
+                );
+            }
             Overlay::Branches(picker) => self.draw_picker(frame, picker),
             Overlay::References { tab, selected } => self.draw_references(frame, *tab, *selected),
             Overlay::Source(source) => self.draw_source(frame, source, panes[1]),
@@ -1207,14 +1382,13 @@ impl App {
 
     fn draw_files(&self, frame: &mut Frame, area: Rect) {
         let visible = self.visible();
-        let block = panel(
-            if self.focus == Focus::Files {
-                "変更ファイル [操作中]"
-            } else {
-                "変更ファイル"
-            },
-            self.focus == Focus::Files,
-        );
+        let title = match (self.flat_files, self.focus == Focus::Files) {
+            (true, true) => "変更ファイル（一覧） [操作中]",
+            (true, false) => "変更ファイル（一覧）",
+            (false, true) => "変更ファイル [操作中]",
+            (false, false) => "変更ファイル",
+        };
+        let block = panel(title, self.focus == Focus::Files);
         if visible.is_empty() {
             frame.render_widget(
                 Paragraph::new(if !self.file_browser.query.is_empty() {
@@ -1236,7 +1410,7 @@ impl App {
                 let (depth, label) = match row {
                     TreeRow::Dir { depth, key, label } => (
                         *depth,
-                        format!(
+                        Line::raw(format!(
                             "{} {}/",
                             if self.collapsed.contains(key) {
                                 "▸"
@@ -1244,30 +1418,38 @@ impl App {
                                 "▾"
                             },
                             clean(label)
-                        ),
+                        )),
                     ),
                     TreeRow::File { depth, index } => {
                         let file = &self.comparison.files[*index];
-                        (
-                            *depth,
-                            format!(
-                                "{} {} {}",
-                                if self.viewed.is_viewed(&self.comparison, file) {
-                                    "✓"
-                                } else {
-                                    "□"
-                                },
-                                file.status,
-                                clean(file.path().rsplit('/').next().unwrap_or_default())
-                            ),
-                        )
+                        let mark = if self.viewed.is_viewed(&self.comparison, file) {
+                            "✓"
+                        } else {
+                            "□"
+                        };
+                        let name = if self.flat_files {
+                            // 枠と「✓ M 」の分を除いた幅に収まらなければ、ファイル名の側を残す
+                            let width = usize::from(area.width).saturating_sub(6);
+                            path_tail(&clean(file.path()), width)
+                        } else {
+                            clean(file.path().rsplit('/').next().unwrap_or_default())
+                        };
+                        // ファイル名は種類（コード・テスト・ドキュメント）で色を分ける
+                        let name_style = file_kind::file_name_style(file.path());
+                        let label = Line::from(vec![
+                            Span::raw(format!("{mark} {} ", file.status)),
+                            Span::styled(name, name_style),
+                        ]);
+                        (*depth, label)
                     }
                 };
                 // Keep a name visible even when a deep tree is shown in a narrow pane.
                 let indent = depth
                     .saturating_mul(2)
                     .min(area.width.saturating_sub(12) as usize);
-                ListItem::new(format!("{}{label}", " ".repeat(indent)))
+                let mut spans = vec![Span::raw(" ".repeat(indent))];
+                spans.extend(label.spans);
+                ListItem::new(Line::from(spans))
             })
             .collect();
         let mut state = ListState::default().with_selected(self.tree_selected(&rows));
@@ -1313,6 +1495,79 @@ impl App {
         }
     }
 
+    fn combined(&self) -> bool {
+        self.combined_diff && !self.file_browser.active
+    }
+
+    fn select_page_file(&mut self, index: usize) {
+        if let Some(selected) = self.visible().iter().position(|&file| file == index) {
+            self.selected = selected;
+            self.reveal_file(index);
+            self.reset_position();
+            self.code_viewport.borrow_mut().take();
+        }
+    }
+
+    fn scroll_combined(&mut self, backwards: bool, steps: usize) {
+        let files = self.visible();
+        let mut selected = self.selected;
+        let mut offset = self.diff_offset;
+        for _ in 0..steps {
+            let Some(&index) = files.get(selected) else { break };
+            if backwards && offset > 0 {
+                offset -= 1;
+            } else if backwards && selected > 0 {
+                selected -= 1;
+                offset = self.display_file(files[selected]).lines.len().saturating_sub(1);
+            } else if !backwards && offset + 1 < self.display_file(index).lines.len() {
+                offset += 1;
+            } else if !backwards && selected + 1 < files.len() {
+                selected += 1;
+                offset = 0;
+            } else {
+                break;
+            }
+        }
+        if selected != self.selected {
+            self.select_page_file(files[selected]);
+        }
+        self.diff_offset = offset;
+    }
+
+    fn draw_combined(&self, frame: &mut Frame, area: Rect, current: usize) {
+        let mut y = area.y;
+        for index in self.visible().into_iter().skip(self.selected) {
+            if y >= area.bottom() { break; }
+            let active = index == current;
+            let offset = if active { self.diff_offset } else { 0 };
+            let file = self.display_file(index);
+            if offset == 0 && (area.height > 1 || !active) {
+                let header = Rect::new(area.x, y, area.width, 1);
+                let title = format!(" ━━ {}", clean(file.path()));
+                let band = Style::default()
+                    .fg(Color::White)
+                    .bg(Color::Rgb(49, 73, 97))
+                    .add_modifier(Modifier::BOLD);
+                frame.render_widget(Paragraph::new(title).style(band), header);
+                if !active && matches!(self.overlay, Overlay::None) {
+                    self.register_click(header, MouseAction::PageRow(index, 0));
+                }
+                y += 1;
+            }
+            let remaining = file.lines.len().saturating_sub(offset).max(1);
+            let height = remaining.min(usize::from(area.bottom() - y)) as u16;
+            if height == 0 { break; }
+            let rows = Rect::new(area.x, y, area.width, height);
+            self.draw_diff_rows(frame, rows, index, offset, active);
+            if !active && matches!(self.overlay, Overlay::None) {
+                for row in 0..height {
+                    self.register_click(Rect::new(area.x, y + row, area.width, 1), MouseAction::PageRow(index, usize::from(row)));
+                }
+            }
+            y += height;
+        }
+    }
+
     fn draw_diff(&mut self, frame: &mut Frame, area: Rect) {
         let index = self.current();
         let path = index.map_or("", |i| self.comparison.files[i].path());
@@ -1320,7 +1575,7 @@ impl App {
         let block = code_panel(
             self.diff_view(index),
             &format!(
-                "{path}{}  旧行/新行  Esc:ファイル一覧へ",
+                "{path}{}  旧行/新行  Esc 2回:ファイル一覧へ",
                 if focused { " [操作中]" } else { "" },
             ),
             focused,
@@ -1334,6 +1589,15 @@ impl App {
             );
             return;
         };
+        frame.render_widget(block, area);
+        if self.combined() {
+            self.draw_combined(frame, inner, index);
+        } else {
+            self.draw_diff_rows(frame, inner, index, self.diff_offset, true);
+        }
+    }
+
+    fn draw_diff_rows(&self, frame: &mut Frame, inner: Rect, index: usize, offset: usize, active: bool) {
         let file = self.display_file(index);
         let mut gutters = Vec::new();
         let mut lines = Vec::new();
@@ -1356,8 +1620,8 @@ impl App {
             .lines
             .iter()
             .enumerate()
-            .skip(self.diff_offset)
-            .take(self.page_height)
+            .skip(offset)
+            .take(usize::from(inner.height))
         {
             let (sign, color) = match line.kind {
                 LineKind::Added => ('+', Color::Green),
@@ -1368,67 +1632,109 @@ impl App {
             let old = line.old_line.map_or(String::new(), |n| n.to_string());
             let new = line.new_line.map_or(String::new(), |n| n.to_string());
             let text = clean(&line.text);
+            // 追加・削除は行番号の横の印と背景色で示し、コードの文字は通常の色で読めるようにする。
+            let text_color = if line.kind == LineKind::Header {
+                color
+            } else {
+                Color::Gray
+            };
             let style = if line.kind != LineKind::Header
                 && !self.query.is_empty()
                 && text.contains(&self.query)
             {
                 Style::default()
-                    .fg(color)
+                    .fg(text_color)
                     .bg(Color::DarkGray)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(color)
+                Style::default().fg(text_color)
             };
             gutters.push(Line::styled(
                 format!("{old:>digits$} {new:>digits$} {sign} "),
                 Style::default().fg(color),
             ));
-            lines.push(code_line(
-                &text,
-                colors
-                    .and_then(|colors| colors.get(line_index))
-                    .and_then(Option::as_ref),
-                style,
-            ));
+            let line_colors = colors
+                .and_then(|colors| colors.get(line_index))
+                .and_then(Option::as_ref);
+            let code = code_line(&text, line_colors, style);
+            let code = intraline::emphasize_changes(code, &file.lines, line_index);
+            lines.push(code);
         }
-        frame.render_widget(block, area);
         let columns = Layout::horizontal([
             Constraint::Length((digits * 2 + 4) as u16),
             Constraint::Min(1),
         ])
         .split(inner);
-        if matches!(self.overlay, Overlay::None) {
+        let (code_area, minimap_area) = if self.combined() {
+            (columns[1], Rect::default())
+        } else {
+            minimap::split(columns[1])
+        };
+        if active && matches!(self.overlay, Overlay::None) {
             self.record_code_viewport(
-                columns[1],
-                self.diff_offset,
+                code_area,
+                offset,
                 self.horizontal,
                 &lines,
                 vec![0; lines.len()],
             );
         }
         frame.render_widget(Paragraph::new(gutters), columns[0]);
+        // 追加・削除行は右端まで背景色を付ける。文字ごとの強調はこの上に重ねる。
+        for (visible_row, line) in file
+            .lines
+            .iter()
+            .skip(offset)
+            .take(usize::from(inner.height))
+            .enumerate()
+        {
+            let background = match line.kind {
+                LineKind::Added => intraline::ADDED_LINE,
+                LineKind::Removed => intraline::REMOVED_LINE,
+                LineKind::Header | LineKind::Context => continue,
+            };
+            let row = Rect::new(
+                code_area.x,
+                code_area.y + visible_row as u16,
+                code_area.width,
+                1,
+            )
+            .intersection(code_area);
+            frame
+                .buffer_mut()
+                .set_style(row, Style::default().bg(background));
+        }
         frame.render_widget(
             Paragraph::new(lines).scroll((0, self.horizontal)),
-            columns[1],
+            code_area,
         );
-        if matches!(self.overlay, Overlay::None) {
+        if active && matches!(self.overlay, Overlay::None) {
             for (visible_row, line) in file
                 .lines
                 .iter()
-                .skip(self.diff_offset)
-                .take(self.page_height)
+                .skip(offset)
+                .take(usize::from(inner.height))
                 .enumerate()
             {
-                let row = self.diff_offset + visible_row;
+                let row = offset + visible_row;
                 if line.kind == LineKind::Header && self.context_gap_action(row, 0).is_some() {
                     let area = Rect::new(
-                        columns[1].x,
-                        columns[1].y + visible_row as u16,
-                        columns[1].width,
+                        code_area.x,
+                        code_area.y + visible_row as u16,
+                        code_area.width,
                         1,
                     )
-                    .intersection(columns[1]);
+                    .intersection(code_area);
                     self.draw_gap_controls(frame, area, row, &line.text);
+                } else if line.kind == LineKind::Header && self.is_fold_summary(row) {
+                    let area = Rect::new(
+                        code_area.x,
+                        code_area.y + visible_row as u16,
+                        code_area.width,
+                        1,
+                    )
+                    .intersection(code_area);
+                    self.register_click(area, MouseAction::OpenFold(row));
                 }
             }
         }
@@ -1438,6 +1744,7 @@ impl App {
                 inner,
             );
         }
+        self.draw_minimap(frame, minimap_area, &file.lines);
     }
 
     fn draw_picker(&self, frame: &mut Frame, picker: &Picker) {
@@ -1474,11 +1781,11 @@ impl App {
         let [current, field] =
             Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(regions[1]);
         let revision = if picker.target == 0 {
-            &self.comparison.base
+            short_ref(&self.comparison.base)
         } else {
-            &self.comparison.head
+            self.head_label()
         };
-        frame.render_widget(Paragraph::new(format!("現在: {}", short_ref(revision))), current);
+        frame.render_widget(Paragraph::new(format!("現在: {revision}")), current);
         draw_search_input(
             frame, field, "検索: ", &picker.query, Some(picker.caret), "", Style::default(),
         );
@@ -1625,16 +1932,21 @@ impl App {
     }
 
     fn draw_source(&self, frame: &mut Frame, source: &Source, pane: Rect) {
-        let area = if source.symbols.is_some() {
-            popup(frame.area(), 98, 96)
-        } else {
-            pane
-        };
+        let area = pane;
         frame.render_widget(Clear, area);
         let query = source
             .symbols
             .as_ref()
-            .map(|search| format!(" 検索語: {}", clean(search.query())))
+            .map(|search| {
+                // 結果が複数あるときは、何件目かと n / N で移れることを示す
+                let position = match search.position() {
+                    Some((current, count)) if count > 1 => {
+                        format!(" ({current}/{count}件 n/N:次/前)")
+                    }
+                    _ => String::new(),
+                };
+                format!(" 検索語: {}{position}", clean(search.query()))
+            })
             .unwrap_or_default();
         let block = code_panel(
             source.code_view(),
@@ -1651,7 +1963,7 @@ impl App {
                 } else if source.from_diff {
                     "差分へ"
                 } else if source.symbols.is_some() {
-                    "名前検索へ"
+                    "ジャンプ元へ"
                 } else if source.all_files.is_some() || source.return_focus.is_some() {
                     "元の画面へ"
                 } else {
@@ -1664,7 +1976,7 @@ impl App {
             Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(block.inner(area));
         let inner = regions[0];
         frame.render_widget(block, area);
-        let lines: Vec<Line> = source
+        let mut lines: Vec<Line> = source
             .lines
             .iter()
             .enumerate()
@@ -1693,6 +2005,9 @@ impl App {
                 line
             })
             .collect();
+        if source.symbols.is_some() {
+            self.paint_source_changes(frame, inner, &source.commit, &source.path, source.offset, &mut lines);
+        }
         let prefixes = source
             .lines
             .iter()
@@ -1703,11 +2018,12 @@ impl App {
             .collect();
         self.record_code_viewport(inner, source.offset, source.horizontal, &lines, prefixes);
         frame.render_widget(Paragraph::new(lines).scroll((0, source.horizontal)), inner);
-        self.draw_click_buttons(
-            frame,
-            regions[1],
-            &[("戻る", MouseAction::Key(KeyCode::Char('q')))],
-        );
+        let buttons: &[_] = if source.symbols.is_some() {
+            &[("ジャンプ元へ戻る", MouseAction::Key(KeyCode::Esc))]
+        } else {
+            &[("戻る", MouseAction::Key(KeyCode::Char('q')))]
+        };
+        self.draw_click_buttons(frame, regions[1], buttons);
     }
 }
 
@@ -1779,6 +2095,27 @@ fn shifted(position: usize, delta: isize, count: usize) -> usize {
     position
         .saturating_add_signed(delta)
         .min(count.saturating_sub(1))
+}
+
+/// 幅に収まらないパスは先頭を「…」に置き換え、末尾（ファイル名の側）を残す。
+fn path_tail(path: &str, width: usize) -> String {
+    if Span::raw(path).width() <= width {
+        return path.to_owned();
+    }
+    let mut tail: Vec<char> = Vec::new();
+    let mut used = 1; // 「…」の分
+    for c in path.chars().rev() {
+        let mut buffer = [0; 4];
+        let cells = Span::raw(&*c.encode_utf8(&mut buffer)).width();
+        if used + cells > width {
+            break;
+        }
+        used += cells;
+        tail.push(c);
+    }
+    tail.reverse();
+    let tail: String = tail.into_iter().collect();
+    format!("…{tail}")
 }
 
 fn clean(text: &str) -> String {
@@ -1955,6 +2292,7 @@ mod tests {
                 merge_base: "basecommit".into(),
                 head_commit: "headcommit".into(),
                 files,
+                worktree: false,
             },
             viewed,
             file_browser: Default::default(),
@@ -1996,6 +2334,13 @@ mod tests {
             mouse_panes: Default::default(),
             file_pane_percent: DEFAULT_FILE_PANE_PERCENT,
             exit_requested: false,
+            worktree_return: None,
+            esc_armed: false,
+            help_query: String::new(),
+            help_caret: SearchCaret::default(),
+            help_editing: false,
+            flat_files: false,
+            combined_diff: false,
         };
         (Fixture(path), app)
     }
@@ -2010,6 +2355,17 @@ mod tests {
         app.selected = 1;
         app.diff_offset = 2;
         app.horizontal = 8;
+        app.focus = Focus::Diff;
+        app.query = "needle".into();
+        // 1 回目は検索を解除するだけで、右ペインに留まる
+        assert!(!press(&mut app, KeyCode::Esc));
+        assert!(app.focus == Focus::Diff);
+        assert!(app.query.is_empty());
+        // ほかのキーを挟むと、また 1 回目から数え直す
+        press(&mut app, KeyCode::Char('l'));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.focus == Focus::Diff);
+        app.horizontal = 8;
         for _ in 0..2 {
             assert!(!press(&mut app, KeyCode::Esc));
             assert!(app.focus == Focus::Files);
@@ -2018,6 +2374,26 @@ mod tests {
         press(&mut app, KeyCode::Tab);
         assert!(app.focus == Focus::Diff);
         assert_eq!((app.selected, app.diff_offset, app.horizontal), (1, 2, 8));
+    }
+
+    #[test]
+    fn q_does_not_quit_but_vim_style_colon_q_does() {
+        let (_fixture, mut app) = app();
+        for focus in [Focus::Files, Focus::Diff] {
+            app.focus = focus;
+            assert!(!press(&mut app, KeyCode::Char('q')));
+        }
+        press(&mut app, KeyCode::Char(':'));
+        press(&mut app, KeyCode::Char('z'));
+        assert!(!press(&mut app, KeyCode::Enter));
+        assert!(app.error.as_deref().is_some_and(|error| error.contains(":z")));
+        press(&mut app, KeyCode::Char(':'));
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.overlay, Overlay::None));
+        press(&mut app, KeyCode::Char(':'));
+        press(&mut app, KeyCode::Char('q'));
+        assert!(press(&mut app, KeyCode::Enter));
     }
 
     #[test]
@@ -2065,11 +2441,13 @@ mod tests {
         assert_eq!(app.diff_offset, 0);
         app.query = "needle".into();
         press(&mut app, KeyCode::Char('n'));
-        assert_eq!(app.diff_offset, 2);
-        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.cursor.position.unwrap().row, 2);
         assert_eq!(app.diff_offset, 0);
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.cursor.position.unwrap().row, 0);
         press(&mut app, KeyCode::Char('N'));
-        assert_eq!(app.diff_offset, 2);
+        assert_eq!(app.cursor.position.unwrap().row, 2);
+        assert_eq!(app.diff_offset, 0);
         app.horizontal = 8;
         app.overlay = Overlay::Source(Source {
             commit: "headcommit".into(),
@@ -2091,9 +2469,63 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         assert!(matches!(app.overlay, Overlay::None));
         assert_eq!(app.current(), Some(1));
-        assert_eq!(app.diff_offset, 2);
+        assert_eq!(app.diff_offset, 0);
         assert_eq!(app.horizontal, 8);
         assert!(app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+    }
+
+    #[test]
+    fn combined_diff_shows_both_files_and_search_wraps_between_them() {
+        use ratatui::backend::TestBackend;
+        let (_fixture, mut app) = app();
+        press(&mut app, KeyCode::Char('D'));
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let screen: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        for file in &app.comparison.files {
+            assert!(screen.contains(&format!("━━ {}", file.path())));
+        }
+        // 短いパスでも、見出しの帯は右ペインの端まで続く。
+        let right = app.mouse_panes[1].right() - 2;
+        let bands = (0..buffer.area.height)
+            .filter(|&y| buffer[(right, y)].bg == Color::Rgb(49, 73, 97))
+            .count();
+        assert_eq!(bands, app.comparison.files.len());
+        press(&mut app, KeyCode::Char('/'));
+        for ch in "needle".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+        for (key, file, row) in [('N', 2, 2), ('n', 0, 0), ('n', 0, 2), ('n', 1, 0)] {
+            press(&mut app, KeyCode::Char(key));
+            assert_eq!(app.current(), Some(file));
+            assert_eq!(app.cursor.position.unwrap().row, row);
+        }
+        press(&mut app, KeyCode::Char('D'));
+        press(&mut app, KeyCode::Char('N'));
+        assert_eq!(app.current(), Some(1));
+        assert_eq!(app.cursor.position.unwrap().row, 2);
+    }
+
+    #[test]
+    fn slash_search_centers_an_offscreen_match() {
+        let (_fixture, mut app) = app();
+        let index = app.current().unwrap();
+        let lines = &mut app.comparison.files[index].lines;
+        let mut line = lines[0].clone();
+        line.kind = LineKind::Context;
+        line.text = "other".into();
+        *lines = vec![line; 40];
+        lines[20].text = "a needle".into();
+        app.page_height = 10;
+        press(&mut app, KeyCode::Char('/'));
+        for ch in "needle".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.diff_offset, 15);
+        assert_eq!(app.cursor.position, Some(cursor::Position { row: 20, byte: 2 }));
     }
 
     #[test]

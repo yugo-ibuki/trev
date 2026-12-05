@@ -381,7 +381,8 @@ mod tests {
         press(&mut app, KeyCode::Char('b'));
         assert!(!app.history.enabled);
         assert!(app.blame_text().is_none());
-        app.activate_mouse_control(MouseAction::History);
+        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('b'));
         assert!(app.blame_text().unwrap().contains("Alice"));
         app.comparison.merge_base = "different".into();
         assert!(app.blame_text().is_none());

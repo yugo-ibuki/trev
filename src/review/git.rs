@@ -1,4 +1,5 @@
-//! コミットを直接読む。作業ツリーやリモートには変更を加えない。
+//! コミットを直接読む。作業ツリーやリモート、インデックスには変更を加えない。
+//! 未コミットの変更は、一時インデックスで作ったどこからも参照されないコミットとして読む。
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -30,6 +31,8 @@ pub(super) struct Comparison {
     pub(super) merge_base: String,
     pub(super) head_commit: String,
     pub(super) files: Vec<FileDiff>,
+    /// head が作業ツリーのスナップショットのとき true。
+    pub(super) worktree: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -295,7 +298,74 @@ impl Repository {
             merge_base,
             head_commit,
             files,
+            worktree: false,
         })
+    }
+
+    /// base と作業ツリー（未追跡のファイルを含み、.gitignore は除く）を比較する。
+    pub(super) fn compare_worktree(&self, base: &str) -> Result<Comparison> {
+        let snapshot = self.worktree_snapshot()?;
+        let mut comparison = self.compare(base, &snapshot)?;
+        // スナップショットは作り直すたびに ID が変わるので、確認済みの保存キーは固定する。
+        comparison.head_key = WORKTREE_KEY.into();
+        comparison.worktree = true;
+        Ok(comparison)
+    }
+
+    fn worktree_snapshot(&self) -> Result<String> {
+        let head = self
+            .resolve("HEAD")
+            .context("HEAD にコミットがありません。先にコミットを作成してください")?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let file_name = format!("trev-index-{}-{stamp}", std::process::id());
+        let index = std::env::temp_dir().join(file_name);
+        let snapshot = self.snapshot_with_index(&index, &head);
+        let _ = std::fs::remove_file(&index);
+        snapshot
+    }
+
+    fn snapshot_with_index(&self, index: &Path, head: &str) -> Result<String> {
+        // 実インデックスを写すと、変更のないファイルを読み直さずに済む。
+        let real_index = text(&self.git_bytes(&["rev-parse", "--git-path", "index"])?)?
+            .trim()
+            .to_owned();
+        let real_index = self.root.join(real_index);
+        if real_index.exists() {
+            std::fs::copy(&real_index, index).context("インデックスを複製できません")?;
+        }
+        let mut add = git_command(&self.root);
+        add.env("GIT_INDEX_FILE", index);
+        run_git(add, &["add", "--all"])?;
+        let mut write_tree = git_command(&self.root);
+        write_tree.env("GIT_INDEX_FILE", index);
+        let tree = run_git(write_tree, &["write-tree"])?;
+        let tree = text(&tree)?.trim().to_owned();
+        let mut commit = git_command(&self.root);
+        for (name, value) in [
+            ("GIT_AUTHOR_NAME", "未コミット"),
+            ("GIT_AUTHOR_EMAIL", "trev@localhost"),
+            ("GIT_COMMITTER_NAME", "未コミット"),
+            ("GIT_COMMITTER_EMAIL", "trev@localhost"),
+        ] {
+            commit.env(name, value);
+        }
+        let message = "作業ツリー";
+        let sha = run_git(
+            commit,
+            &[
+                "commit-tree",
+                "--no-gpg-sign",
+                &tree,
+                "-p",
+                head,
+                "-m",
+                message,
+            ],
+        )?;
+        Ok(text(&sha)?.trim().to_owned())
     }
 
     pub(super) fn file_text(&self, commit: &str, path: &str) -> Result<String> {
@@ -340,11 +410,14 @@ pub(super) fn git_command(path: &Path) -> Command {
     command
 }
 
+const WORKTREE_KEY: &str = "worktree";
+
 fn git_at(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let mut child = git_command(path)
-        .args(args)
-        .spawn()
-        .context("git を起動できません")?;
+    run_git(git_command(path), args)
+}
+
+fn run_git(mut command: Command, args: &[&str]) -> Result<Vec<u8>> {
+    let mut child = command.args(args).spawn().context("git を起動できません")?;
     let stderr = child
         .stderr
         .take()
@@ -422,12 +495,6 @@ fn parse_lines(patch: &str) -> Result<Vec<DiffLine>> {
             old = hunk_start(parts.next())?;
             new = hunk_start(parts.next())?;
             in_hunk = true;
-            lines.push(DiffLine {
-                kind: LineKind::Header,
-                text: line.into(),
-                old_line: None,
-                new_line: None,
-            });
             continue;
         }
         let (kind, body, old_line, new_line) = if in_hunk {
@@ -535,19 +602,18 @@ mod tests {
     }
 
     #[test]
-    fn display_omits_file_metadata_and_preserves_hunk_markers() {
+    fn display_omits_hunk_headers_and_preserves_line_numbers() {
         let patch = "diff --git a/file b/file\nold mode 100644\nnew mode 100755\nindex abc..def\n--- a/file\n+++ b/file\n@@ -2 +2 @@\n--- content\n+++ content\n";
         let lines = parse_lines(patch).unwrap();
-        assert_eq!(lines.len(), 5);
+        assert_eq!(lines.len(), 4);
         assert_eq!(lines[0].text, "old mode 100644");
         assert_eq!(lines[1].text, "new mode 100755");
-        assert_eq!(lines[2].text, "@@ -2 +2 @@");
-        assert_eq!(lines[3].kind, LineKind::Removed);
-        assert_eq!(lines[3].text, "-- content");
-        assert_eq!(lines[3].old_line, Some(2));
-        assert_eq!(lines[4].kind, LineKind::Added);
-        assert_eq!(lines[4].text, "++ content");
-        assert_eq!(lines[4].new_line, Some(2));
+        assert_eq!(lines[2].kind, LineKind::Removed);
+        assert_eq!(lines[2].text, "-- content");
+        assert_eq!(lines[2].old_line, Some(2));
+        assert_eq!(lines[3].kind, LineKind::Added);
+        assert_eq!(lines[3].text, "++ content");
+        assert_eq!(lines[3].new_line, Some(2));
     }
 
     #[test]
@@ -669,6 +735,38 @@ mod tests {
                 .all(|choice| repo.resolve(&choice.revision).unwrap()
                     == f.git(&["rev-parse", "HEAD"]))
         );
+    }
+
+    #[test]
+    fn worktree_comparison_includes_uncommitted_and_untracked_files_without_touching_index() {
+        let f = Fixture::new();
+        f.write("tracked.txt", b"old\n");
+        f.write("staged.txt", b"old\n");
+        f.write(".gitignore", b"ignored.txt\n");
+        f.commit();
+        f.write("tracked.txt", b"new\n");
+        f.write("staged.txt", b"staged\n");
+        f.git(&["add", "staged.txt"]);
+        f.write("untracked.txt", b"added\n");
+        f.write("ignored.txt", b"ignored\n");
+        let status_before = f.git(&["status", "--porcelain"]);
+        let repo = f.repo();
+
+        let comparison = repo.compare_worktree("HEAD").unwrap();
+
+        let mut paths = Vec::new();
+        for file in &comparison.files {
+            paths.push(file.path());
+        }
+        assert_eq!(paths, ["staged.txt", "tracked.txt", "untracked.txt"]);
+        assert!(comparison.worktree);
+        assert_eq!(comparison.head_key, WORKTREE_KEY);
+        let source = repo
+            .file_text(&comparison.head_commit, "tracked.txt")
+            .unwrap();
+        assert_eq!(source, "new\n");
+        assert_eq!(f.git(&["status", "--porcelain"]), status_before);
+        assert_eq!(f.git(&["stash", "list"]), "");
     }
 
     #[test]
