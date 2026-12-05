@@ -17,11 +17,29 @@ pub(super) struct FileBrowser {
     selected: usize,
     paths_job: Option<Job<Vec<String>>>,
     source_job: Option<(String, Job<String>)>,
-    requested_source: Option<String>,
+    requested_source: Option<(String, u32)>,
+    pending_reveal: Option<(String, Option<u32>)>,
     error: Option<String>,
 }
 
 impl FileBrowser {
+    fn select_path(&mut self, index: usize) {
+        if self.query.is_empty() {
+            let path = &self.paths[index];
+            for (separator, _) in path.match_indices('/') {
+                self.collapsed.remove(&path[..separator]);
+            }
+            self.rebuild_rows();
+        }
+        if let Some(row) = self
+            .rows
+            .iter()
+            .position(|row| matches!(row, TreeRow::File { index: i, .. } if *i == index))
+        {
+            self.selected = row;
+        }
+    }
+
     fn rebuild_rows(&mut self) {
         if self.query.is_empty() {
             self.rows = self.tree.rows(&self.collapsed);
@@ -123,28 +141,8 @@ impl App {
         browser.active = !browser.active;
         browser.requested_source = None;
         browser.editing = false;
-        if browser.active
-            && (browser.head.as_ref() != Some(&self.comparison.head_commit)
-                || browser.error.is_some())
-        {
-            let repository = self.repository_copy();
-            let head = self.comparison.head_commit.clone();
-            let revision = head.clone();
-            let (tx, rx) = mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(
-                    all_files::list_paths(&repository, &revision).map_err(|e| format!("{e:#}")),
-                );
-            });
-            self.file_browser = FileBrowser {
-                active: true,
-                head: Some(head),
-                paths_job: Some(rx),
-                query: std::mem::take(&mut self.file_browser.query),
-                caret: self.file_browser.caret,
-                diff_collapsed: std::mem::take(&mut self.file_browser.diff_collapsed),
-                ..Default::default()
-            };
+        if browser.active {
+            self.ensure_browser_paths();
         }
         if self.browser_source() {
             self.overlay = Overlay::None;
@@ -163,6 +161,81 @@ impl App {
         }
     }
 
+    fn ensure_browser_paths(&mut self) {
+        let browser = &self.file_browser;
+        if browser.head.as_ref() != Some(&self.comparison.head_commit) || browser.error.is_some() {
+            let repository = self.repository_copy();
+            let head = self.comparison.head_commit.clone();
+            let revision = head.clone();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(
+                    all_files::list_paths(&repository, &revision).map_err(|e| format!("{e:#}")),
+                );
+            });
+            self.file_browser = FileBrowser {
+                active: self.file_browser.active,
+                head: Some(head),
+                paths_job: Some(rx),
+                query: std::mem::take(&mut self.file_browser.query),
+                caret: self.file_browser.caret,
+                diff_collapsed: std::mem::take(&mut self.file_browser.diff_collapsed),
+                ..Default::default()
+            };
+        }
+    }
+
+    pub(super) fn request_browser_reveal(&mut self, commit: &str, path: &str, line: u32) -> bool {
+        self.ensure_browser_paths();
+        let line =
+            (commit == self.comparison.head_commit && !self.comparison.worktree).then_some(line);
+        if self.file_browser.paths_job.is_some() {
+            self.file_browser.pending_reveal = Some((path.to_owned(), line));
+            false
+        } else {
+            self.reveal_in_browser(path, line)
+        }
+    }
+
+    pub(super) fn browser_reveal_pending(&self) -> bool {
+        self.file_browser.pending_reveal.is_some()
+    }
+
+    pub(super) fn cancel_browser_reveal(&mut self) {
+        self.file_browser.pending_reveal = None;
+    }
+
+    fn reveal_in_browser(&mut self, path: &str, line: Option<u32>) -> bool {
+        let browser = &mut self.file_browser;
+        let Some(index) = browser.paths.iter().position(|candidate| candidate == path) else {
+            self.error = Some(format!("比較先の全ファイルにありません: {}", clean(path)));
+            return false;
+        };
+        if !browser.query.is_empty()
+            && !clean(path)
+                .to_lowercase()
+                .contains(&browser.query.to_lowercase())
+        {
+            browser.query.clear();
+            browser.caret = SearchCaret::default();
+            std::mem::swap(&mut self.collapsed, &mut browser.diff_collapsed);
+            browser.rebuild_rows();
+        }
+        browser.active = true;
+        browser.editing = false;
+        browser.select_path(index);
+        self.overlay = Overlay::None;
+        self.focus = Focus::Diff;
+        self.file_browser.requested_source = None;
+        if line.is_some() && self.open_all_files_diff(path, line) {
+            self.cursor = cursor::CodeCursor::at_row(self.diff_offset);
+        } else if !self.open_all_files_diff(path, None) {
+            self.file_browser.requested_source = Some((path.to_owned(), line.unwrap_or(1)));
+            self.start_browser_source();
+        }
+        true
+    }
+
     pub(super) fn refresh_file_browser(&mut self) {
         if self.file_browser.active
             && self.file_browser.head.as_ref() != Some(&self.comparison.head_commit)
@@ -174,9 +247,6 @@ impl App {
 
     pub(super) fn poll_file_browser(&mut self) -> bool {
         let browser = &mut self.file_browser;
-        if !browser.active {
-            return false;
-        }
         let mut changed = false;
         if let Some(result) = browser.paths_job.as_ref().and_then(job_result) {
             browser.paths_job = None;
@@ -192,10 +262,20 @@ impl App {
                 }
             }
             changed = true;
-            self.reveal_current_in_browser();
-            self.preview_browser_selection();
+            if let Some((path, line)) = browser.pending_reveal.take() {
+                if let Some(error) = &browser.error {
+                    self.error = Some(error.clone());
+                } else {
+                    self.reveal_in_browser(&path, line);
+                }
+            } else if browser.active {
+                self.reveal_current_in_browser();
+                self.preview_browser_selection();
+            }
         }
-        if matches!(self.overlay, Overlay::None) || self.browser_source() {
+        if self.file_browser.active
+            && (matches!(self.overlay, Overlay::None) || self.browser_source())
+        {
             let browser = &mut self.file_browser;
             if let Some(result) = browser
                 .source_job
@@ -203,12 +283,16 @@ impl App {
                 .and_then(|(_, job)| job_result(job))
             {
                 let (path, _) = browser.source_job.take().unwrap();
-                if browser.requested_source.as_ref() == Some(&path) {
-                    browser.requested_source = None;
+                if browser
+                    .requested_source
+                    .as_ref()
+                    .is_some_and(|(requested, _)| *requested == path)
+                {
+                    let (_, line) = browser.requested_source.take().unwrap();
                     match result {
                         Ok(text) => {
                             let mut source =
-                                Source::new(self.comparison.head_commit.clone(), path, 1, text);
+                                Source::new(self.comparison.head_commit.clone(), path, line, text);
                             source.from_browser = true;
                             self.overlay = Overlay::Source(source);
                         }
@@ -306,19 +390,7 @@ impl App {
         let Some(index) = browser.paths.iter().position(|p| p == path) else {
             return;
         };
-        if browser.query.is_empty() {
-            for (separator, _) in path.match_indices('/') {
-                browser.collapsed.remove(&path[..separator]);
-            }
-            browser.rebuild_rows();
-        }
-        if let Some(row) = browser
-            .rows
-            .iter()
-            .position(|row| matches!(row, TreeRow::File { index: i, .. } if *i == index))
-        {
-            browser.selected = row;
-        }
+        browser.select_path(index);
     }
 
     fn preview_browser_selection(&mut self) {
@@ -346,7 +418,7 @@ impl App {
         if self.open_all_files_diff(&path, None) {
             self.overlay = Overlay::None;
         } else {
-            self.file_browser.requested_source = Some(path);
+            self.file_browser.requested_source = Some((path, 1));
             self.start_browser_source();
         }
     }
@@ -355,7 +427,7 @@ impl App {
         if self.file_browser.source_job.is_some() {
             return;
         }
-        let Some(path) = self.file_browser.requested_source.clone() else {
+        let Some((path, _)) = self.file_browser.requested_source.clone() else {
             return;
         };
         let repository = self.repository_copy();
@@ -554,6 +626,67 @@ mod tests {
         assert!(!app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)));
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.visible(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn revealing_a_result_waits_for_the_tree_and_opens_its_diff() {
+        let (_fixture, mut app) = app();
+        app.comparison.files[1].new_path = "src/nested/target.rs".into();
+        app.file_browser.query = "a.rs".into();
+        assert!(!app.request_browser_reveal("headcommit", "src/nested/target.rs", 13));
+        assert!(!app.file_browser.active);
+        let (tx, rx) = mpsc::channel();
+        app.file_browser.paths_job = Some(rx);
+        tx.send(Ok(vec!["a.rs".into(), "src/nested/target.rs".into()]))
+            .unwrap();
+
+        assert!(app.poll_file_browser());
+        let browser = &app.file_browser;
+        assert!(browser.active && browser.query.is_empty());
+        assert!(!browser.collapsed.contains("src"));
+        assert!(!browser.collapsed.contains("src/nested"));
+        assert!(matches!(
+            browser.rows[browser.selected],
+            TreeRow::File { index: 1, .. }
+        ));
+        assert_eq!(app.current(), Some(1));
+        assert_eq!(app.diff_offset, 2);
+        assert!(matches!(app.overlay, Overlay::None));
+        assert!(app.focus == Focus::Diff);
+        press(&mut app, KeyCode::Tab);
+        assert!(app.focus == Focus::Files);
+    }
+
+    #[test]
+    fn revealing_an_unchanged_result_opens_normal_browser_source_at_the_hit() {
+        let (_fixture, mut app) = app();
+        let (tx, rx) = mpsc::channel();
+        app.file_browser.head = Some("headcommit".into());
+        app.file_browser.paths_job = Some(rx);
+        tx.send(Ok(vec!["src/plain.txt".into()])).unwrap();
+        assert!(app.poll_file_browser());
+        assert!(app.request_browser_reveal("headcommit", "src/plain.txt", 2));
+        let (tx, rx) = mpsc::channel();
+        app.file_browser.source_job = Some(("src/plain.txt".into(), rx));
+        tx.send(Ok("first\nsecond\nthird".into())).unwrap();
+        assert!(app.poll_file_browser());
+        assert!(matches!(&app.overlay, Overlay::Source(s) if s.from_browser
+            && s.symbols.is_none() && s.path == "src/plain.txt" && s.matched == 1));
+        assert!(app.focus == Focus::Diff);
+    }
+
+    #[test]
+    fn a_missing_result_path_does_not_leave_the_current_screen() {
+        let (_fixture, mut app) = app();
+        app.file_browser.head = Some("headcommit".into());
+        app.overlay = Overlay::Help(0);
+        assert!(!app.request_browser_reveal("basecommit", "removed.rs", 2));
+        assert!(matches!(app.overlay, Overlay::Help(0)));
+        assert!(!app.file_browser.active);
+        assert!(app
+            .error
+            .as_ref()
+            .is_some_and(|message| message.contains("removed.rs")));
     }
 
     #[test]

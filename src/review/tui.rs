@@ -676,6 +676,7 @@ impl App {
         copy: impl FnOnce(&mut Self, &mut cursor::CodeCursor),
     ) -> bool {
         self.mouse_down = None;
+        self.cancel_browser_reveal();
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return true;
         }
@@ -946,6 +947,17 @@ impl App {
             }
             Overlay::Source(mut source) => {
                 match key.code {
+                    KeyCode::Char('g')
+                        if key.modifiers == KeyModifiers::CONTROL && source.symbols.is_some() =>
+                    {
+                        if self.request_browser_reveal(
+                            &source.commit,
+                            &source.path,
+                            (source.matched as u32).saturating_add(1),
+                        ) {
+                            return false;
+                        }
+                    }
                     KeyCode::Char('s') => {
                         self.open_source_symbol_picker(source);
                         return false;
@@ -1229,7 +1241,7 @@ impl App {
                     ("省略区間を開閉", "ze"), ("全体／差分", "a"), ("全差分／1ファイル", "D"),
                 ],
                 Overlay::Source(s) if s.symbols.is_some() => &[
-                    ("ジャンプ元に戻る", "Esc"), ("検索結果に戻る", "q"), ("次／前の結果", "n/N"),
+                    ("全ファイルで開く", "Ctrl+G"), ("ジャンプ元に戻る", "Esc"), ("検索結果に戻る", "q"), ("次／前の結果", "n/N"),
                 ],
                 Overlay::Source(s) if s.from_diff => &[("差分に戻る", "A"), ("定義を探す", "gd"), ("使用箇所を探す", "gr")],
                 _ => &[],
@@ -1278,6 +1290,8 @@ impl App {
                     (
                         if self.esc_armed {
                             "もう一度 Esc を押すとファイル一覧へ戻ります".into()
+                        } else if self.browser_reveal_pending() {
+                            "全ファイルを読み込み中…".into()
                         } else if self.browser_loading_source() || self.head_source_job.is_some() {
                             "ソースを読み込み中…".into()
                         } else if matches!(self.overlay, Overlay::SymbolPicker(_)) {
@@ -2031,7 +2045,10 @@ impl App {
         self.record_code_viewport(inner, source.offset, source.horizontal, &lines, prefixes);
         frame.render_widget(Paragraph::new(lines).scroll((0, source.horizontal)), inner);
         let buttons: &[_] = if source.symbols.is_some() {
-            &[("ジャンプ元へ戻る", MouseAction::Key(KeyCode::Esc))]
+            &[
+                ("全ファイルで開く", MouseAction::RevealInBrowser),
+                ("ジャンプ元へ戻る", MouseAction::Key(KeyCode::Esc)),
+            ]
         } else {
             &[("戻る", MouseAction::Key(KeyCode::Char('q')))]
         };

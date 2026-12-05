@@ -218,6 +218,12 @@ impl App {
     }
 
     pub(super) fn mouse(&mut self, mouse: MouseEvent) -> bool {
+        if matches!(
+            mouse.kind,
+            MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ) {
+            self.cancel_browser_reveal();
+        }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.mouse_down = self

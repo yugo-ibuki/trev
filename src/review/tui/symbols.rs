@@ -626,6 +626,13 @@ impl App {
                     search.source_job = None;
                 }
             }
+            KeyCode::Char('g') if key.modifiers == KeyModifiers::CONTROL && !search.editing => {
+                if let Some(hit) = search.results.as_ref().and_then(|r| r.hits.get(search.selected)) {
+                    if self.request_browser_reveal(&search.commit, &hit.path, hit.line) {
+                        return;
+                    }
+                }
+            }
             KeyCode::Char('/') if !search.editing => search.editing = true,
             KeyCode::PageUp => search.selected = search.selected.saturating_sub(self.page_height),
             KeyCode::PageDown => {
@@ -753,7 +760,9 @@ impl App {
         if !search.editing {
             self.register_click(regions[1], MouseAction::Key(KeyCode::Char('/')));
         }
-        let message = if let Some(error) = &search.error {
+        let message = if self.browser_reveal_pending() {
+            Some("全ファイルを読み込み中…".into())
+        } else if let Some(error) = &search.error {
             Some(clean(error))
         } else if search.source_job.is_some() {
             Some("ソースを読み込み中…".into())
@@ -810,14 +819,17 @@ impl App {
         } else {
             "開く"
         };
-        let mut buttons = vec![
-            (action, MouseAction::Key(KeyCode::Enter)),
+        let mut buttons = vec![(action, MouseAction::Key(KeyCode::Enter))];
+        if !search.editing && search.count() > 0 {
+            buttons.push(("全ファイルで開く", MouseAction::RevealInBrowser));
+        }
+        buttons.extend([
             (
                 test_filter_label(search.exclude_tests),
                 MouseAction::ToggleTestReferences,
             ),
             ("戻る", MouseAction::Key(KeyCode::Esc)),
-        ];
+        ]);
         let group_label;
         if search.mode == SymbolMode::Usages && !search.exclude_tests
             && search.results.is_some() && !search.editing
@@ -840,7 +852,7 @@ impl App {
         } else {
             ""
         };
-        frame.render_widget(Paragraph::new(format!("名前と構文による候補です。同名の別要素を含む場合があります。{limit}\nTab:定義/使用箇所 j/k・↑↓:移動 /:検索語を編集\nCtrl+T:テスト除外 / 使用箇所でt:処理・テスト Enter:検索/開く Esc:戻る")).wrap(Wrap { trim: false }), regions[4]);
+        frame.render_widget(Paragraph::new(format!("名前と構文による候補です。同名の別要素を含む場合があります。{limit}\nTab:定義/使用箇所 j/k・↑↓:移動 /:検索語を編集\nCtrl+T:テスト除外 / 使用箇所でt:処理・テスト Ctrl+G:全ファイルで開く Enter:検索/開く Esc:戻る")).wrap(Wrap { trim: false }), regions[4]);
     }
 }
 
@@ -866,6 +878,31 @@ mod tests {
             row,
             modifiers,
         })
+    }
+
+    #[test]
+    fn ctrl_g_requests_the_browser_from_results_and_opened_symbol_source() {
+        let (_fixture, mut app) = super::super::tests::app();
+        let mut search = Symbols::new("headcommit".into(), "a.rs".into(), SymbolMode::Usages, None);
+        search.editing = false;
+        search.results = Some(ContentResults {
+            hits: vec![ContentHit { path: "b.rs".into(), line: 12, text: "needle".into() }],
+            truncated: false,
+        });
+        app.overlay = Overlay::Symbols(Box::new(search));
+        let key = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL);
+        assert!(!app.key(key));
+        assert!(app.browser_reveal_pending());
+        let Overlay::Symbols(search) = std::mem::replace(&mut app.overlay, Overlay::None) else {
+            panic!("results should remain open while the browser loads");
+        };
+        let mut source = Source::new("headcommit".into(), "b.rs".into(), 1, "needle".into());
+        source.symbols = Some(search);
+        app.overlay = Overlay::Source(source);
+        assert!(!app.key(key));
+        assert!(app.browser_reveal_pending());
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.browser_reveal_pending());
     }
 
     #[test]

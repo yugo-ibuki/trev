@@ -7,6 +7,7 @@ pub(super) enum MouseAction {
     PathFilter,
     BrowserRow(usize),
     ToggleTestReferences,
+    RevealInBrowser,
     /// ミニマップの行。値はその行が表す差分の先頭行
     Minimap(usize),
     /// 折りたたみの案内の行
@@ -144,6 +145,9 @@ impl App {
             }
             MouseAction::ToggleTestReferences => {
                 self.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+            }
+            MouseAction::RevealInBrowser => {
+                self.key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
             }
             MouseAction::Minimap(line) => self.jump_from_minimap(line),
             MouseAction::OpenFold(row) => self.open_fold_row(row),
