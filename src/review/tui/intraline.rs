@@ -8,9 +8,11 @@ use ratatui::{
 
 use crate::review::git::{DiffLine, LineKind};
 
+/// 暗い差分背景に合わせる、端末のパレットに依存しない既定の文字色。
+pub(super) const CODE_FOREGROUND: Color = Color::Rgb(216, 222, 233);
 /// 削除行の背景
 pub(super) const REMOVED_LINE: Color = Color::Rgb(46, 27, 30);
-/// 追加行の背景。文字が読みやすいように、ごく薄い色にする
+/// 追加行の背景
 pub(super) const ADDED_LINE: Color = Color::Rgb(23, 38, 29);
 /// 削除行の中で変わった文字の背景
 const REMOVED_CHANGE: Color = Color::Rgb(100, 40, 47);

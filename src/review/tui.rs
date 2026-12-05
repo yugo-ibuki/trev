@@ -1633,10 +1633,10 @@ impl App {
             let new = line.new_line.map_or(String::new(), |n| n.to_string());
             let text = clean(&line.text);
             // 追加・削除は行番号の横の印と背景色で示し、コードの文字は通常の色で読めるようにする。
-            let text_color = if line.kind == LineKind::Header {
-                color
-            } else {
-                Color::Gray
+            let text_color = match line.kind {
+                LineKind::Header => color,
+                LineKind::Added | LineKind::Removed => intraline::CODE_FOREGROUND,
+                LineKind::Context => Color::Gray,
             };
             let style = if line.kind != LineKind::Header
                 && !self.query.is_empty()
@@ -2710,8 +2710,18 @@ mod tests {
                 None,
             ],
         ));
-        app.query = "new".into();
         let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        for (symbol, background) in [("v", intraline::ADDED_LINE), ("o", intraline::REMOVED_LINE)] {
+            assert!(buffer.content.iter().any(|cell| cell.symbol() == symbol
+                && cell.fg == intraline::CODE_FOREGROUND
+                && cell.bg == background));
+        }
+        assert!(buffer.content.iter().any(|cell| cell.symbol() == "n"
+            && cell.fg == Color::Magenta));
+
+        app.query = "new".into();
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let buffer = terminal.backend().buffer();
         assert!(buffer.content.iter().any(|cell| cell.symbol() == "n"

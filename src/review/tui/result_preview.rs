@@ -133,7 +133,7 @@ impl App {
         } else {
             (LineKind::Removed, intraline::REMOVED_LINE)
         };
-        let background = Style::default().bg(color);
+        let changed_style = Style::default().fg(intraline::CODE_FOREGROUND).bg(color);
         for change in &file.lines {
             if change.kind != kind {
                 continue;
@@ -147,9 +147,9 @@ impl App {
                 continue;
             };
             if let Some(row) = rows.get_mut(y) {
-                row.style = row.style.patch(background);
+                row.style = row.style.patch(changed_style);
                 let band = Rect::new(area.x, area.y + y as u16, area.width, 1);
-                frame.buffer_mut().set_style(band, background);
+                frame.buffer_mut().set_style(band, changed_style);
             }
         }
     }
@@ -294,6 +294,13 @@ mod tests {
             let buffer = terminal.backend().buffer();
             assert_eq!(buffer[(9, 0)].fg, highlight::KEYWORD);
             assert_eq!(buffer[(9, 0)].bg, expected);
+            assert_eq!(buffer[(13, 0)].symbol(), "(");
+            let plain_foreground = if expected == Color::Reset {
+                Color::Reset
+            } else {
+                intraline::CODE_FOREGROUND
+            };
+            assert_eq!(buffer[(13, 0)].fg, plain_foreground);
             assert_eq!(buffer[(39, 0)].bg, expected);
             assert_eq!(buffer[(0, 0)].bg, selected_style().bg.unwrap());
             assert_eq!(buffer[(39, 1)].bg, Color::Reset);
