@@ -1,12 +1,15 @@
 //! 削除行と追加行を組にして、同じ行の中で変わった文字の範囲を求める。
-use std::ops::Range;
+use std::{io::IsTerminal, ops::Range};
 
 use ratatui::{
     style::{Color, Style},
     text::{Line, Span},
 };
 
-use crate::review::git::{DiffLine, LineKind};
+use crate::review::{
+    git::{DiffLine, LineKind},
+    highlight,
+};
 
 /// 暗い差分背景に合わせる、端末のパレットに依存しない既定の文字色。
 pub(super) const CODE_FOREGROUND: Color = Color::Rgb(216, 222, 233);
@@ -18,6 +21,81 @@ pub(super) const ADDED_LINE: Color = Color::Rgb(23, 38, 29);
 const REMOVED_CHANGE: Color = Color::Rgb(100, 40, 47);
 /// 追加行の中で変わった文字の背景
 const ADDED_CHANGE: Color = Color::Rgb(38, 82, 52);
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum DiffTheme {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl DiffTheme {
+    pub(super) fn detect(no_color: bool) -> Self {
+        match std::env::var("TREV_THEME").as_deref() {
+            Ok("light") => Self::Light,
+            Ok("dark") => Self::Dark,
+            _ if !no_color && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() => {
+                match terminal_colorsaurus::theme_mode(Default::default()) {
+                    Ok(terminal_colorsaurus::ThemeMode::Light) => Self::Light,
+                    _ => Self::Dark,
+                }
+            }
+            _ => Self::Dark,
+        }
+    }
+
+    pub(super) fn foreground(self) -> Color {
+        match self {
+            Self::Dark => CODE_FOREGROUND,
+            Self::Light => Color::Rgb(31, 35, 40),
+        }
+    }
+
+    pub(super) fn line_background(self, kind: LineKind) -> Option<Color> {
+        match (self, kind) {
+            (Self::Dark, LineKind::Added) => Some(ADDED_LINE),
+            (Self::Dark, LineKind::Removed) => Some(REMOVED_LINE),
+            (Self::Light, LineKind::Added) => Some(Color::Rgb(230, 249, 235)),
+            (Self::Light, LineKind::Removed) => Some(Color::Rgb(255, 235, 233)),
+            (_, LineKind::Header | LineKind::Context) => None,
+        }
+    }
+
+    fn change_background(self, removed: bool) -> Color {
+        match (self, removed) {
+            (Self::Dark, true) => REMOVED_CHANGE,
+            (Self::Dark, false) => ADDED_CHANGE,
+            (Self::Light, true) => Color::Rgb(255, 185, 185),
+            (Self::Light, false) => Color::Rgb(173, 228, 190),
+        }
+    }
+
+    pub(super) fn search_background(self) -> Color {
+        match self {
+            Self::Dark => Color::DarkGray,
+            Self::Light => Color::Rgb(255, 230, 148),
+        }
+    }
+
+    /// Keep syntax categories distinct while using darker ink on light diff backgrounds.
+    pub(super) fn recolor_tokens(self, spans: &mut [Span<'_>]) {
+        if self == Self::Light {
+            for span in spans {
+                span.style.fg = span.style.fg.map(|color| match color {
+                    highlight::KEYWORD => Color::Rgb(113, 34, 135),
+                    highlight::STRING => Color::Rgb(24, 84, 46),
+                    highlight::CONSTANT => Color::Rgb(124, 53, 14),
+                    highlight::TYPE => Color::Rgb(109, 68, 15),
+                    highlight::FUNCTION => Color::Rgb(20, 69, 137),
+                    highlight::COMMENT => Color::Rgb(67, 80, 92),
+                    highlight::OPERATOR => Color::Rgb(15, 77, 88),
+                    highlight::SPECIAL => Color::Rgb(135, 28, 54),
+                    _ => color,
+                });
+            }
+        }
+    }
+}
 
 /// 比べる単位の数の上限（多すぎる行は比べない）
 const MAX_CELLS: usize = 250_000;
@@ -31,20 +109,20 @@ pub(super) fn emphasize_changes(
     code: Line<'static>,
     lines: &[DiffLine],
     index: usize,
+    theme: DiffTheme,
 ) -> Line<'static> {
     let Some(pair) = paired_line(lines, index) else {
         return code;
     };
     let line = &lines[index];
-    let (ranges, color) = if line.kind == LineKind::Removed {
-        let changes = changed_ranges(&line.text, &lines[pair].text);
-        (changes.map(|(old, _)| old), REMOVED_CHANGE)
+    let removed = line.kind == LineKind::Removed;
+    let ranges = if removed {
+        changed_ranges(&line.text, &lines[pair].text).map(|(old, _)| old)
     } else {
-        let changes = changed_ranges(&lines[pair].text, &line.text);
-        (changes.map(|(_, new)| new), ADDED_CHANGE)
+        changed_ranges(&lines[pair].text, &line.text).map(|(_, new)| new)
     };
     match ranges {
-        Some(ranges) => paint_ranges(code, &ranges, color),
+        Some(ranges) => paint_ranges(code, &ranges, theme.change_background(removed)),
         None => code,
     }
 }

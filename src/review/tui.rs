@@ -250,6 +250,7 @@ struct App {
     help_max: u16,
     help_page: u16,
     history: blame::History,
+    diff_theme: intraline::DiffTheme,
     colors: VecDeque<(ColorKey, DiffColors)>,
     result_preview: result_preview::Preview,
     colors_job: Option<(ColorKey, Job<DiffColors>)>,
@@ -282,6 +283,7 @@ pub(super) fn run(
     comparison: Comparison,
     viewed: ViewedStore,
 ) -> Result<()> {
+    let no_color = std::env::var("NO_COLOR").is_ok_and(|value| !value.is_empty());
     let mut app = App {
         repository,
         comparison,
@@ -311,6 +313,7 @@ pub(super) fn run(
         help_max: 0,
         help_page: 1,
         history: Default::default(),
+        diff_theme: intraline::DiffTheme::detect(no_color),
         colors: VecDeque::new(),
         result_preview: Default::default(),
         colors_job: None,
@@ -335,7 +338,6 @@ pub(super) fn run(
     };
     app.select_first_tree_file();
     let mut screen = Screen::enter()?;
-    let no_color = std::env::var("NO_COLOR").is_ok_and(|value| !value.is_empty());
     let mut dirty = true;
     loop {
         dirty |= app.poll_jobs();
@@ -1633,9 +1635,10 @@ impl App {
             let new = line.new_line.map_or(String::new(), |n| n.to_string());
             let text = clean(&line.text);
             // 追加・削除は行番号の横の印と背景色で示し、コードの文字は通常の色で読めるようにする。
+            let changed = matches!(line.kind, LineKind::Added | LineKind::Removed);
             let text_color = match line.kind {
                 LineKind::Header => color,
-                LineKind::Added | LineKind::Removed => intraline::CODE_FOREGROUND,
+                LineKind::Added | LineKind::Removed => self.diff_theme.foreground(),
                 LineKind::Context => Color::Gray,
             };
             let style = if line.kind != LineKind::Header
@@ -1644,7 +1647,11 @@ impl App {
             {
                 Style::default()
                     .fg(text_color)
-                    .bg(Color::DarkGray)
+                    .bg(if changed {
+                        self.diff_theme.search_background()
+                    } else {
+                        Color::DarkGray
+                    })
                     .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(text_color)
@@ -1656,9 +1663,16 @@ impl App {
             let line_colors = colors
                 .and_then(|colors| colors.get(line_index))
                 .and_then(Option::as_ref);
-            let code = code_line(&text, line_colors, style);
-            let code = intraline::emphasize_changes(code, &file.lines, line_index);
-            lines.push(code);
+            let mut code = code_line(&text, line_colors, style);
+            if changed {
+                self.diff_theme.recolor_tokens(&mut code.spans);
+            }
+            lines.push(intraline::emphasize_changes(
+                code,
+                &file.lines,
+                line_index,
+                self.diff_theme,
+            ));
         }
         let columns = Layout::horizontal([
             Constraint::Length((digits * 2 + 4) as u16),
@@ -1688,10 +1702,8 @@ impl App {
             .take(usize::from(inner.height))
             .enumerate()
         {
-            let background = match line.kind {
-                LineKind::Added => intraline::ADDED_LINE,
-                LineKind::Removed => intraline::REMOVED_LINE,
-                LineKind::Header | LineKind::Context => continue,
+            let Some(background) = self.diff_theme.line_background(line.kind) else {
+                continue;
             };
             let row = Rect::new(
                 code_area.x,
@@ -2320,6 +2332,7 @@ mod tests {
             help_max: 0,
             help_page: 1,
             history: Default::default(),
+            diff_theme: Default::default(),
             colors: VecDeque::new(),
             result_preview: Default::default(),
             colors_job: None,
@@ -2745,6 +2758,46 @@ mod tests {
             rows.iter().any(|row| row.contains("12 + value")),
             "{rows:?}"
         );
+    }
+
+    #[test]
+    fn light_diff_colors_the_whole_row_and_distinguishes_inline_edits() {
+        use ratatui::backend::TestBackend;
+        let (_fixture, mut app) = app();
+        app.diff_theme = intraline::DiffTheme::Light;
+        app.comparison.files[0].lines[0].text = "terms: 7,".into();
+        app.comparison.files[0].lines[1].text = "terms: 7.6,".into();
+        let key = app.color_key(0);
+        app.colors.push_back((
+            key,
+            vec![
+                None,
+                Some(vec![
+                    Span::raw("terms: "),
+                    Span::styled("7.6", Style::default().fg(highlight::CONSTANT)),
+                    Span::raw(","),
+                ]),
+                None,
+            ],
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let added = Color::Rgb(230, 249, 235);
+        let removed = Color::Rgb(255, 235, 233);
+        let (x, y) = (0..20)
+            .flat_map(|y| (0..100).map(move |x| (x, y)))
+            .find(|&(x, y)| buffer[(x, y)].symbol() == "t" && buffer[(x, y)].bg == added)
+            .unwrap();
+        assert_eq!(buffer[(x, y - 1)].bg, removed);
+        assert_eq!(buffer[(x, y)].fg, Color::Rgb(31, 35, 40));
+        assert!(buffer.content.iter().filter(|cell| cell.bg == added).count() > 30);
+        assert_eq!(buffer[(x + 7, y)].symbol(), "7");
+        assert_eq!(buffer[(x + 7, y)].bg, added);
+        assert_eq!(buffer[(x + 8, y)].symbol(), ".");
+        assert_eq!(buffer[(x + 8, y)].bg, Color::Rgb(173, 228, 190));
+        assert_eq!(buffer[(x + 9, y)].fg, Color::Rgb(124, 53, 14));
+        assert_eq!(buffer[(x, y + 1)].bg, Color::Reset);
     }
 
     #[test]
