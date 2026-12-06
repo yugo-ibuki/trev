@@ -8,6 +8,8 @@ pub(super) enum MouseAction {
     BrowserRow(usize),
     ToggleTestReferences,
     RevealInBrowser,
+    FileTab(usize),
+    CloseOtherFileTabs,
     /// ミニマップの行。値はその行が表す差分の先頭行
     Minimap(usize),
     /// 折りたたみの案内の行
@@ -149,6 +151,8 @@ impl App {
             MouseAction::RevealInBrowser => {
                 self.key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
             }
+            MouseAction::FileTab(index) => self.open_file_tab(index),
+            MouseAction::CloseOtherFileTabs => self.close_other_file_tabs(),
             MouseAction::Minimap(line) => self.jump_from_minimap(line),
             MouseAction::OpenFold(row) => self.open_fold_row(row),
             MouseAction::Quit => self.exit_requested = true,
