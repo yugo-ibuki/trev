@@ -62,6 +62,19 @@ impl PickLine {
 }
 
 impl SymbolPicker {
+    pub(super) fn select_name_at(&mut self, row: usize, byte: usize) -> bool {
+        let Some(token) = self
+            .lines
+            .get(row)
+            .and_then(|line| line.ranges.iter().position(|range| range.contains(&byte)))
+        else {
+            return false;
+        };
+        self.selected = row;
+        self.token = token;
+        true
+    }
+
     fn selected_name(&self) -> Option<&str> {
         let line = self.lines.get(self.selected)?;
         let range = line.ranges.get(self.token)?;
@@ -906,7 +919,7 @@ mod tests {
     }
 
     #[test]
-    fn arrows_preview_results_and_single_click_opens_the_selected_file() {
+    fn arrows_and_clicks_select_results_and_enter_opens_the_file() {
         use ratatui::backend::TestBackend;
         for mode in [SymbolMode::Definitions, SymbolMode::Usages] {
             let (_fixture, mut app) = super::super::tests::app();
@@ -945,6 +958,8 @@ mod tests {
                 .find_map(|(rect, action)| (*action == MouseAction::SelectRow(0)).then_some(*rect))
                 .unwrap();
             assert!(click(&mut app, rect.x, rect.y, KeyModifiers::NONE));
+            assert!(matches!(&app.overlay, Overlay::Symbols(s) if s.selected == 0 && s.source_job.is_none()));
+            press(&mut app, KeyCode::Enter);
             assert!(
                 matches!(&app.overlay, Overlay::Symbols(s) if s.source_job.as_ref().is_some_and(|(path, line, _)| path == "first.rs" && *line == 3))
             );
@@ -952,7 +967,7 @@ mod tests {
     }
 
     #[test]
-    fn mouse_search_keeps_removed_head_and_source_origins() {
+    fn click_then_gd_and_shift_click_keep_removed_head_and_source_origins() {
         let (_fixture, mut app) = super::super::tests::app();
         app.record_code_viewport(
             Rect::new(10, 10, 30, 2),
@@ -962,6 +977,9 @@ mod tests {
             vec![0, 0],
         );
         assert!(click(&mut app, 14, 10, KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Overlay::None));
+        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('d'));
         let Overlay::Symbols(search) = &app.overlay else {
             panic!()
         };
@@ -987,6 +1005,9 @@ mod tests {
         );
         assert!(!click(&mut app, 10, 10, KeyModifiers::NONE));
         assert!(click(&mut app, 21, 10, KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Overlay::Source(_)));
+        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('d'));
         let Overlay::Symbols(search) = &app.overlay else {
             panic!()
         };
@@ -1012,6 +1033,8 @@ mod tests {
             vec![11],
         );
         assert!(click(&mut app, 12, 0, KeyModifiers::NONE));
+        assert!(matches!(&app.overlay, Overlay::SymbolPicker(picker) if picker.selected_name() == Some("名前")));
+        press(&mut app, KeyCode::Enter);
         let Overlay::Symbols(search) = &app.overlay else {
             panic!()
         };
@@ -1049,9 +1072,9 @@ mod tests {
             &[Line::from("// name"), Line::from("let s = \"name\";")],
             vec![0, 0],
         );
-        assert!(!click(&mut app, 4, 0, KeyModifiers::NONE));
-        assert!(!click(&mut app, 10, 1, KeyModifiers::NONE));
-        assert!(!click(&mut app, 3, 1, KeyModifiers::NONE));
+        assert!(!click(&mut app, 4, 0, KeyModifiers::SHIFT));
+        assert!(!click(&mut app, 10, 1, KeyModifiers::SHIFT));
+        assert!(!click(&mut app, 3, 1, KeyModifiers::SHIFT));
         app.mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 4,

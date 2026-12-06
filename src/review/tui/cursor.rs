@@ -445,6 +445,23 @@ impl App {
         }
     }
 
+    pub(super) fn place_code_cursor(&mut self, row: usize, byte: usize) -> bool {
+        if !matches!(self.overlay, Overlay::None | Overlay::Source(_)) {
+            return false;
+        }
+        self.focus = Focus::Diff;
+        self.file_browser.editing = false;
+        self.esc_armed = false;
+        if self.cursor_rows().valid(row) {
+            let mut cursor = self.take_cursor();
+            cursor.position = Some(Position { row, byte });
+            cursor.anchor = None;
+            cursor.cancel_pending();
+            self.put_cursor(cursor);
+        }
+        true
+    }
+
     pub(super) fn prepare_code_cursor(&mut self) {
         if !self.code_cursor_visible() {
             return;
@@ -589,7 +606,12 @@ impl App {
             cursor.count = 0;
             self.put_cursor(cursor);
             if let Some(p) = position {
-                self.click_symbol(p.row, p.byte, key.code == KeyCode::Char('r'));
+                let mode = if key.code == KeyCode::Char('r') {
+                    SymbolMode::Usages
+                } else {
+                    SymbolMode::Definitions
+                };
+                self.search_symbol_at(p.row, p.byte, mode, false);
             }
             return true;
         }
