@@ -178,10 +178,10 @@ impl App {
             match (key.code, key.modifiers) {
                 _ if toggle => self.file_tabs.picker = None,
                 (KeyCode::Esc, _) => self.file_tabs.picker = None,
-                (KeyCode::Left, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => {
+                (KeyCode::Left, _) | (KeyCode::Char('h'), KeyModifiers::NONE) => {
                     self.file_tabs.picker = Some(index.saturating_sub(1))
                 }
-                (KeyCode::Right, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => {
+                (KeyCode::Right, _) | (KeyCode::Char('l'), KeyModifiers::NONE) => {
                     self.file_tabs.picker = Some(shifted(index, 1, self.file_tabs.tabs.len()))
                 }
                 (KeyCode::Enter, _) => self.open_file_tab(index),
@@ -216,7 +216,7 @@ impl App {
             "ファイルタブ"
         };
         let keys = if selecting {
-            "j/k ←/→ Enter x/o"
+            "h/l ←/→ Enter x/o"
         } else {
             "Ctrl+T:選択"
         };
@@ -365,24 +365,25 @@ mod tests {
     }
 
     #[test]
-    fn j_and_k_select_the_next_and_previous_tabs() {
+    fn h_and_l_select_the_previous_and_next_tabs() {
         let (_fixture, mut app) = app();
         app.pin_file_tab(Target::Diff(0));
         app.select_page_file(1);
         app.pin_file_tab(Target::Diff(1));
 
         pick(&mut app);
-        press(&mut app, KeyCode::Char('j'));
-        assert_eq!(app.file_tabs.picker, Some(1));
+        press(&mut app, KeyCode::Char('j')); // File-list bindings do not move between tabs.
         press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.file_tabs.picker, Some(1));
+        press(&mut app, KeyCode::Char('h'));
         assert_eq!(app.file_tabs.picker, Some(0));
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.current(), Some(0));
 
         pick(&mut app);
-        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Char('h'));
         assert_eq!(app.file_tabs.picker, Some(0));
-        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('l'));
         assert_eq!(app.file_tabs.picker, Some(1));
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.current(), Some(1));
