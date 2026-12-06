@@ -134,6 +134,19 @@ impl App {
         }
     }
 
+    pub(super) fn close_other_file_tabs(&mut self) {
+        self.remember_file_tab();
+        let Some(index) = self.file_tabs.active else {
+            self.error = Some("表示中のファイルはタブで開いていません".into());
+            return;
+        };
+        let current = self.file_tabs.tabs.swap_remove(index);
+        self.file_tabs.tabs.clear();
+        self.file_tabs.tabs.push(current);
+        self.file_tabs.active = Some(0);
+        self.file_tabs.picker = None;
+    }
+
     fn close_file_tab(&mut self, index: usize) {
         self.file_tabs.tabs.remove(index);
         if self.file_tabs.tabs.is_empty() {
@@ -173,6 +186,9 @@ impl App {
                 KeyCode::Char('x') if key.modifiers == KeyModifiers::NONE => {
                     self.close_file_tab(index)
                 }
+                KeyCode::Char('o') if key.modifiers == KeyModifiers::NONE => {
+                    self.close_other_file_tabs()
+                }
                 _ => {}
             }
             return true;
@@ -196,22 +212,50 @@ impl App {
         let tabs = &self.file_tabs;
         let focus = tabs.picker.or(tabs.active).unwrap_or(0);
         let selecting = tabs.picker.is_some();
-        let prefix = if selecting {
-            "←/→ Enter x:閉じる "
+        let heading = if selecting {
+            "タブ選択"
         } else {
-            "Ctrl+T:タブ "
+            "ファイルタブ"
+        };
+        let keys = if selecting {
+            "←/→ Enter x/o"
+        } else {
+            "Ctrl+T:選択"
         };
         let mut x = area.x;
-        let prefix_span = Span::styled(prefix, Style::default().fg(Color::Cyan));
-        let prefix_width = prefix_span.width() as u16;
-        if prefix_width.saturating_add(4) < area.width {
+        let prefix_width = (Span::raw(heading).width().max(Span::raw(keys).width()) + 2) as u16;
+        if prefix_width.saturating_add(6) < area.width {
             frame.render_widget(
-                Paragraph::new(Line::from(prefix_span)),
-                Rect::new(x, area.y, prefix_width, 1),
+                Paragraph::new(vec![
+                    Line::styled(heading, Style::default().add_modifier(Modifier::BOLD)),
+                    Line::styled(keys, Style::default().fg(Color::Cyan)),
+                ]),
+                Rect::new(x, area.y, prefix_width, 2),
             );
             x += prefix_width;
         }
-        let width = usize::from(area.right().saturating_sub(x));
+        let clickable = matches!(self.overlay, Overlay::None | Overlay::Source(_));
+        let mut right = area.right();
+        if area.width >= 72 && tabs.tabs.len() > 1 && tabs.active.is_some() {
+            let label = if selecting {
+                "他を閉じる (o)"
+            } else {
+                "他を閉じる"
+            };
+            let button_width = Span::raw(label).width() as u16 + 3;
+            right -= button_width;
+            if clickable {
+                self.draw_click_buttons(
+                    frame,
+                    Rect::new(right + 1, area.y + 1, button_width - 1, 1),
+                    &[(label, MouseAction::CloseOtherFileTabs)],
+                );
+            }
+        }
+        let width = usize::from(right.saturating_sub(x));
+        if width < 5 {
+            return;
+        }
         let paths: Vec<_> = tabs
             .tabs
             .iter()
@@ -229,16 +273,13 @@ impl App {
             .map(|path| {
                 let name = filename(path);
                 let label = if counts[name] > 1 { path } else { name };
-                format!(
-                    " {} ",
-                    path_tail(&clean(label), width.saturating_sub(2).min(24))
-                )
+                format!(" {} ", path_tail(&clean(label), (width - 4).min(24)))
             })
             .collect();
         let mut start = focus;
-        let mut used = Span::raw(&labels[focus]).width();
+        let mut used = Span::raw(&labels[focus]).width() + 2;
         while start > 0 {
-            let previous = Span::raw(&labels[start - 1]).width();
+            let previous = Span::raw(&labels[start - 1]).width() + 3;
             if previous + used > width {
                 break;
             }
@@ -246,25 +287,32 @@ impl App {
             start -= 1;
         }
         for (index, label) in labels.iter().enumerate().skip(start) {
-            let w = Span::raw(label).width() as u16;
-            if w > area.right().saturating_sub(x) {
+            let label_width = Span::raw(label).width();
+            let w = (label_width + 2) as u16;
+            if w > right.saturating_sub(x) {
                 break;
             }
-            let style = if tabs.picker == Some(index) {
-                selected_style()
+            let (outline, body) = if tabs.picker == Some(index) {
+                let style = selected_style().bg(Color::Yellow);
+                (style, style)
             } else if tabs.active == Some(index) {
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                let style = selected_style();
+                (style, style)
             } else {
-                Style::default()
+                (Style::default().fg(Color::DarkGray), Style::default())
             };
-            let rect = Rect::new(x, area.y, w, 1);
-            frame.render_widget(Paragraph::new(Line::from(Span::styled(label, style))), rect);
-            if matches!(self.overlay, Overlay::None | Overlay::Source(_)) {
+            let rect = Rect::new(x, area.y, w, 2);
+            let cap = Line::styled(format!("╭{}╮", "─".repeat(label_width)), outline);
+            let name = Line::from(vec![
+                Span::styled("│", outline),
+                Span::styled(label, body),
+                Span::styled("│", outline),
+            ]);
+            frame.render_widget(Paragraph::new(vec![cap, name]), rect);
+            if clickable {
                 self.register_click(rect, MouseAction::FileTab(index));
             }
-            x += w;
+            x = x.saturating_add(w + 1);
         }
     }
 }
@@ -316,6 +364,67 @@ mod tests {
         press(&mut app, KeyCode::Char('x'));
         assert!(!app.has_file_tabs());
         assert!(app.focus == Focus::Files);
+    }
+
+    #[test]
+    fn tab_strip_distinguishes_the_open_file_from_the_picker_and_can_close_others() {
+        let (_fixture, mut app) = app();
+        app.pin_file_tab(Target::Diff(0));
+        app.select_page_file(1);
+        app.pin_file_tab(Target::Diff(1));
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let tab_rect = |app: &App, index| {
+            app.mouse_targets
+                .borrow()
+                .iter()
+                .find_map(|(rect, action)| {
+                    (*action == MouseAction::FileTab(index)).then_some(*rect)
+                })
+                .unwrap()
+        };
+        let a = tab_rect(&app, 0);
+        let b = tab_rect(&app, 1);
+        let buffer = terminal.backend().buffer();
+        assert_eq!(a.height, 2);
+        assert_eq!(buffer[(a.x, a.y)].symbol(), "╭");
+        assert_eq!(buffer[(a.x, a.y + 1)].symbol(), "│");
+        assert_eq!(buffer[(a.x + 2, a.y + 1)].bg, Color::Reset);
+        assert_eq!(buffer[(b.x + 2, b.y + 1)].bg, Color::Cyan);
+        assert!(app
+            .mouse_targets
+            .borrow()
+            .iter()
+            .any(|(_, action)| *action == MouseAction::CloseOtherFileTabs));
+
+        pick(&mut app);
+        press(&mut app, KeyCode::Left);
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let a = tab_rect(&app, 0);
+        let b = tab_rect(&app, 1);
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(a.x + 2, a.y + 1)].bg, Color::Yellow);
+        assert_eq!(buffer[(b.x + 2, b.y + 1)].bg, Color::Cyan);
+        press(&mut app, KeyCode::Char('o'));
+        assert_eq!(app.current(), Some(1)); // Keep open b.rs, not highlighted a.rs.
+        assert_eq!(app.file_tabs.tabs.len(), 1);
+    }
+
+    #[test]
+    fn tabonly_keeps_current_file_and_its_position() {
+        let (_fixture, mut app) = app();
+        app.pin_file_tab(Target::Diff(0));
+        app.select_page_file(1);
+        app.pin_file_tab(Target::Diff(1));
+        app.diff_offset = 2;
+        press(&mut app, KeyCode::Char(':'));
+        for ch in "tabonly".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        assert!(!press(&mut app, KeyCode::Enter));
+        assert_eq!(app.file_tabs.tabs.len(), 1);
+        assert_eq!(app.current(), Some(1));
+        assert_eq!(app.diff_offset, 2);
     }
 
     #[test]

@@ -861,6 +861,8 @@ impl App {
                         self.overlay = restore(origin);
                         if matches!(command, "tabclose" | "tabc") {
                             self.close_current_file_tab();
+                        } else if matches!(command, "tabonly" | "tabo") {
+                            self.close_other_file_tabs();
                         } else if !command.is_empty() {
                             self.error = Some(format!("不明なコマンドです: :{}", clean(command)));
                         }
@@ -1234,7 +1236,7 @@ impl App {
         let area = frame.area();
         let show_tabs = self.has_file_tabs();
         let sections = Layout::vertical([
-            Constraint::Length(3 + u16::from(show_tabs)),
+            Constraint::Length(if show_tabs { 5 } else { 3 }),
             Constraint::Min(1),
             Constraint::Length(2),
         ])
@@ -1314,8 +1316,8 @@ impl App {
                 .style(Style::default().fg(Color::Cyan)),
             sections[0],
         );
-        if show_tabs && sections[0].height > 3 {
-            self.draw_file_tabs(frame, Rect::new(area.x, sections[0].y + 3, area.width, 1));
+        if show_tabs && sections[0].height >= 5 {
+            self.draw_file_tabs(frame, Rect::new(area.x, sections[0].y + 3, area.width, 2));
         }
         let panes = if area.width < 72 {
             Layout::default()
@@ -1434,7 +1436,7 @@ impl App {
                     ":",
                     input,
                     Some(SearchCaret::default()),
-                    "  :tabclose タブを閉じる / :q 終了 / Esc 取消",
+                    "  :tabclose タブを閉じる / :tabonly 他を閉じる / :q 終了",
                     Style::default(),
                 );
             }
