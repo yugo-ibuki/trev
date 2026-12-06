@@ -73,8 +73,8 @@ impl App {
             Overlay::Symbols(search) => search.preview_target(),
             Overlay::References { tab, selected } => {
                 let file = self.current()?;
-                let (commit, path) = self.comparison.files[file].source(&self.comparison);
-                let row = self.indexes.get(commit)?.rows(path, *tab).get(*selected)?;
+                let (commit, _) = self.comparison.files[file].source(&self.comparison);
+                let row = self.references(*tab).nth(*selected)?;
                 Some(Target::new(commit, &row.path, row.line))
             }
             _ => None,
@@ -128,12 +128,15 @@ impl App {
         }) else {
             return;
         };
-        let (kind, color) = if head {
-            (LineKind::Added, intraline::ADDED_LINE)
+        let kind = if head {
+            LineKind::Added
         } else {
-            (LineKind::Removed, intraline::REMOVED_LINE)
+            LineKind::Removed
         };
-        let background = Style::default().bg(color);
+        let Some(color) = self.diff_theme.line_background(kind) else {
+            return;
+        };
+        let changed_style = Style::default().fg(self.diff_theme.foreground()).bg(color);
         for change in &file.lines {
             if change.kind != kind {
                 continue;
@@ -147,9 +150,15 @@ impl App {
                 continue;
             };
             if let Some(row) = rows.get_mut(y) {
-                row.style = row.style.patch(background);
+                row.style = row.style.patch(changed_style);
+                if let Some((gutter, code)) = row.spans.split_first_mut() {
+                    if gutter.style.fg == Some(Color::Gray) {
+                        gutter.style.fg = changed_style.fg;
+                    }
+                    self.diff_theme.recolor_tokens(code);
+                }
                 let band = Rect::new(area.x, area.y + y as u16, area.width, 1);
-                frame.buffer_mut().set_style(band, background);
+                frame.buffer_mut().set_style(band, changed_style);
             }
         }
     }
@@ -294,10 +303,38 @@ mod tests {
             let buffer = terminal.backend().buffer();
             assert_eq!(buffer[(9, 0)].fg, highlight::KEYWORD);
             assert_eq!(buffer[(9, 0)].bg, expected);
+            assert_eq!(buffer[(13, 0)].symbol(), "(");
+            let plain_foreground = if expected == Color::Reset {
+                Color::Reset
+            } else {
+                intraline::CODE_FOREGROUND
+            };
+            assert_eq!(buffer[(13, 0)].fg, plain_foreground);
             assert_eq!(buffer[(39, 0)].bg, expected);
             assert_eq!(buffer[(0, 0)].bg, selected_style().bg.unwrap());
             assert_eq!(buffer[(39, 1)].bg, Color::Reset);
         }
+    }
+
+    #[test]
+    fn changed_preview_rows_use_light_background_and_darker_syntax() {
+        use ratatui::backend::TestBackend;
+        let (_fixture, mut app) = super::super::tests::app();
+        app.diff_theme = intraline::DiffTheme::Light;
+        let mut rows = excerpt(&preview_lines("a.rs", "fn a() {}"), 1, 1);
+        let mut terminal = Terminal::new(TestBackend::new(40, 1)).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                app.paint_source_changes(frame, area, "headcommit", "a.rs", 11, &mut rows);
+                frame.render_widget(Paragraph::new(rows.clone()), area);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(9, 0)].fg, Color::Rgb(113, 34, 135));
+        assert_eq!(buffer[(13, 0)].fg, app.diff_theme.foreground());
+        assert_eq!(buffer[(39, 0)].bg, Color::Rgb(230, 249, 235));
+        assert_eq!(buffer[(0, 0)].bg, selected_style().bg.unwrap());
     }
 
     #[test]
@@ -367,6 +404,7 @@ mod tests {
         std::fs::write(root.join("first.ts"), "export const first = 1;\n").unwrap();
         std::fs::write(root.join("second.ts"), "export const second = 2;\n").unwrap();
         std::fs::write(root.join("caller.ts"), "import './main';\n").unwrap();
+        std::fs::write(root.join("caller.test.ts"), "import './main';\n").unwrap();
         git(&["add", "."]);
         git(&[
             "-c",
@@ -439,6 +477,12 @@ mod tests {
             }
         ));
         assert!(!render(&mut app).contains("FIRST_ONLY"));
+        assert!(render(&mut app).contains("caller.test.ts"));
+        app.activate_mouse_control(MouseAction::ToggleTestReferences);
+        let text = render(&mut app);
+        assert!(text.contains("caller.ts"));
+        assert!(!text.contains("caller.test.ts"));
+        assert_eq!(app.result_preview_target().unwrap().key.path, "caller.ts");
         // The actual rendered open action reuses Enter and the immutable committed source.
         let action = app
             .mouse_targets

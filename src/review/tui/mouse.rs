@@ -178,12 +178,6 @@ impl App {
                 return Some(MouseHit::Divider(right.x - column));
             }
         }
-        if (matches!(self.overlay, Overlay::None) || self.browser_source())
-            && self.focus == Focus::Files
-            && self.mouse_panes[1].contains((column, row).into())
-        {
-            return Some(MouseHit::Pane(Focus::Diff));
-        }
         if let Some((row, byte)) = self
             .code_viewport
             .borrow()
@@ -218,6 +212,12 @@ impl App {
     }
 
     pub(super) fn mouse(&mut self, mouse: MouseEvent) -> bool {
+        if matches!(
+            mouse.kind,
+            MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ) {
+            self.cancel_browser_reveal();
+        }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.mouse_down = self
@@ -265,21 +265,18 @@ impl App {
                         true
                     }
                     MouseHit::Code(row, byte) => {
-                        self.click_symbol(row, byte, mouse.modifiers.contains(KeyModifiers::SHIFT))
+                        if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                            self.search_symbol_at(row, byte, SymbolMode::Usages, false)
+                        } else if let Overlay::SymbolPicker(picker) = &mut self.overlay {
+                            picker.select_name_at(row, byte)
+                        } else {
+                            self.place_code_cursor(row, byte)
+                        }
                     }
                 }
             }
             _ => self.scroll_by_mouse(mouse),
         }
-    }
-
-    pub(super) fn click_symbol(&mut self, row: usize, byte: usize, usages: bool) -> bool {
-        let mode = if usages {
-            SymbolMode::Usages
-        } else {
-            SymbolMode::Definitions
-        };
-        self.search_symbol_at(row, byte, mode, false)
     }
 
     /// row 行目の byte の位置にある名前を探す。jump が true なら Cmd+B と同じく、
@@ -357,7 +354,7 @@ mod tests {
     use ratatui::{buffer::Buffer, widgets::Widget};
 
     #[test]
-    fn pane_clicks_select_before_search_and_wheel_preserves_keyboard_focus() {
+    fn code_clicks_place_the_cursor_and_wheel_preserves_keyboard_focus() {
         use ratatui::{backend::TestBackend, Terminal};
         let (_fixture, mut app) = super::super::tests::app();
         app.focus = Focus::Files;
@@ -374,7 +371,7 @@ mod tests {
             app.mouse(event(MouseEventKind::Down(MouseButton::Left)));
             app.mouse(event(MouseEventKind::Up(MouseButton::Left)))
         };
-        // A code click while the left pane is active only selects the right pane.
+        // Plain clicks never start a name search, even with the right pane already active.
         let (x, y) = {
             let viewport = app.code_viewport.borrow();
             let view = viewport.as_ref().unwrap();
@@ -383,9 +380,9 @@ mod tests {
         assert!(click(&mut app, x, y));
         assert!(app.focus == Focus::Diff);
         assert!(matches!(app.overlay, Overlay::None));
+        assert_eq!(app.cursor.position, Some(cursor::Position { row: 0, byte: 4 }));
         assert!(click(&mut app, x, y));
-        assert!(matches!(app.overlay, Overlay::Symbols(_)));
-        super::super::tests::press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.overlay, Overlay::None));
         terminal.draw(|frame| app.draw(frame)).unwrap();
         app.focus = Focus::Files;
         assert!(click(&mut app, right.x, right.y));

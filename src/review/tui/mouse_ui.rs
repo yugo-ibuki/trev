@@ -6,6 +6,8 @@ pub(super) enum MouseAction {
     Key(KeyCode),
     PathFilter,
     BrowserRow(usize),
+    ToggleTestReferences,
+    RevealInBrowser,
     /// ミニマップの行。値はその行が表す差分の先頭行
     Minimap(usize),
     /// 折りたたみの案内の行
@@ -141,6 +143,12 @@ impl App {
                 }
                 self.open_browser_row(index, Focus::Files);
             }
+            MouseAction::ToggleTestReferences => {
+                self.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+            }
+            MouseAction::RevealInBrowser => {
+                self.key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+            }
             MouseAction::Minimap(line) => self.jump_from_minimap(line),
             MouseAction::OpenFold(row) => self.open_fold_row(row),
             MouseAction::Quit => self.exit_requested = true,
@@ -183,7 +191,10 @@ impl App {
                 return;
             }
             Overlay::AllFiles(search) => search.select_row(index),
-            Overlay::Symbols(search) => search.select_row(index),
+            Overlay::Symbols(search) => {
+                search.select_row(index);
+                return;
+            }
             Overlay::Branches(picker) => picker.selected = index,
             Overlay::References { selected, .. } => {
                 *selected = index;

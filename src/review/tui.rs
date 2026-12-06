@@ -30,7 +30,7 @@ use ratatui::{
 };
 
 use super::{
-    git::{Comparison, LineKind, RefChoice, Repository},
+    git::{Comparison, LineChanges, LineKind, RefChoice, Repository},
     highlight::{self, Spans},
     references::{FileReference, ReferenceIndex},
     viewed::ViewedStore,
@@ -294,12 +294,14 @@ struct App {
     refs: Vec<RefChoice>,
     refs_job: Option<Job<Vec<RefChoice>>>,
     indexes: HashMap<String, ReferenceIndex>,
+    exclude_test_refs: bool,
     index_job: Option<(String, Job<ReferenceIndex>)>,
     index_error: Option<String>,
     page_height: usize,
     help_max: u16,
     help_page: u16,
     history: blame::History,
+    diff_theme: intraline::DiffTheme,
     colors: VecDeque<(ColorKey, DiffColors)>,
     result_preview: result_preview::Preview,
     colors_job: Option<(ColorKey, Job<DiffColors>)>,
@@ -332,6 +334,7 @@ pub(super) fn run(
     comparison: Comparison,
     viewed: ViewedStore,
 ) -> Result<()> {
+    let no_color = std::env::var("NO_COLOR").is_ok_and(|value| !value.is_empty());
     let mut app = App {
         repository,
         comparison,
@@ -355,12 +358,14 @@ pub(super) fn run(
         refs: Vec::new(),
         refs_job: None,
         indexes: HashMap::new(),
+        exclude_test_refs: false,
         index_job: None,
         index_error: None,
         page_height: 10,
         help_max: 0,
         help_page: 1,
         history: Default::default(),
+        diff_theme: intraline::DiffTheme::detect(no_color),
         colors: VecDeque::new(),
         result_preview: Default::default(),
         colors_job: None,
@@ -385,7 +390,6 @@ pub(super) fn run(
     };
     app.select_first_tree_file();
     let mut screen = Screen::enter()?;
-    let no_color = std::env::var("NO_COLOR").is_ok_and(|value| !value.is_empty());
     let mut dirty = true;
     loop {
         dirty |= app.poll_jobs();
@@ -714,6 +718,7 @@ impl App {
         copy: impl FnOnce(&mut Self, &mut cursor::CodeCursor),
     ) -> bool {
         self.mouse_down = None;
+        self.cancel_browser_reveal();
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return true;
         }
@@ -962,16 +967,21 @@ impl App {
             } => {
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('q') => return false,
+                    _ if is_test_filter_key(key, true) => {
+                        self.exclude_test_refs = !self.exclude_test_refs;
+                        selected = 0;
+                    }
                     KeyCode::Tab | KeyCode::BackTab => {
                         tab = 1 - tab;
                         selected = 0;
                     }
                     KeyCode::Up | KeyCode::Char('k') => selected = selected.saturating_sub(1),
                     KeyCode::Down | KeyCode::Char('j') => {
-                        selected = shifted(selected, 1, self.references(tab).len());
+                        selected = shifted(selected, 1, self.references(tab).count());
                     }
                     KeyCode::Enter => {
-                        if let Some(reference) = self.references(tab).get(selected) {
+                        let reference = self.references(tab).nth(selected);
+                        if let Some(reference) = reference {
                             if let Some(file) = self.current() {
                                 let (commit, _) =
                                     self.comparison.files[file].source(&self.comparison);
@@ -1001,6 +1011,17 @@ impl App {
             }
             Overlay::Source(mut source) => {
                 match key.code {
+                    KeyCode::Char('g')
+                        if key.modifiers == KeyModifiers::CONTROL && source.symbols.is_some() =>
+                    {
+                        if self.request_browser_reveal(
+                            &source.commit,
+                            &source.path,
+                            (source.matched as u32).saturating_add(1),
+                        ) {
+                            return false;
+                        }
+                    }
                     KeyCode::Char('s') => {
                         self.open_source_symbol_picker(source);
                         return false;
@@ -1215,14 +1236,14 @@ impl App {
         false
     }
 
-    fn references(&self, tab: usize) -> &[FileReference] {
-        let Some(file) = self.current() else {
-            return &[];
-        };
-        let (commit, path) = self.comparison.files[file].source(&self.comparison);
-        self.indexes
-            .get(commit)
-            .map_or(&[], |index| index.rows(path, tab))
+    fn references(&self, tab: usize) -> impl Iterator<Item = &FileReference> {
+        let rows = self.current().and_then(|file| {
+            let (commit, path) = self.comparison.files[file].source(&self.comparison);
+            self.indexes.get(commit).map(|index| index.rows(path, tab))
+        });
+        rows.unwrap_or_default()
+            .iter()
+            .filter(|row| !self.exclude_test_refs || !super::test_paths::is_test_path(&row.path))
     }
 
     fn can_resize_panes(&self) -> bool {
@@ -1238,6 +1259,26 @@ impl App {
         let changed = self.file_pane_percent != percent;
         self.file_pane_percent = percent;
         changed
+    }
+
+    fn open_file_line_changes(&self) -> Option<LineChanges> {
+        if let Overlay::Source(source) = &self.overlay {
+            let comparison = &self.comparison;
+            let head = source.commit == comparison.head_commit;
+            if !head && source.commit != comparison.merge_base {
+                return None;
+            }
+            let file = comparison.files.iter().find(|file| {
+                if head {
+                    file.status != 'D' && file.new_path == source.path
+                } else {
+                    file.status != 'A' && file.old_path == source.path
+                }
+            });
+            return Some(file.map_or_else(LineChanges::default, |file| file.line_changes));
+        }
+        self.current()
+            .map(|index| self.comparison.files[index].line_changes)
     }
 
     fn draw(&mut self, frame: &mut Frame) {
@@ -1271,8 +1312,16 @@ impl App {
             Span::styled(label, badge),
             Span::raw(format!(" → head: {}", self.head_label())),
         ]);
-        let progress = format!(
-            "確認 {}/{}{}",
+        let mut progress = Line::raw("全体 ");
+        progress
+            .spans
+            .extend(line_change_spans(self.comparison.line_changes()));
+        if let Some(file) = self.open_file_line_changes() {
+            progress.spans.push(Span::raw("   このファイル "));
+            progress.spans.extend(line_change_spans(file));
+        }
+        progress.spans.push(Span::raw(format!(
+            "   確認 {}/{}{}",
             viewed_count,
             self.comparison.files.len(),
             if self.only_unviewed && !self.file_browser.active {
@@ -1280,7 +1329,7 @@ impl App {
             } else {
                 ""
             }
-        );
+        )));
         let hints: &[(&str, &str)] = if self.file_browser.editing {
             &[("絞り込みを確定", "Enter"), ("入力を消去", "Ctrl+U")]
         } else {
@@ -1297,7 +1346,7 @@ impl App {
                     ("省略区間を開閉", "ze"), ("全体／差分", "a"), ("全差分／1ファイル", "D"),
                 ],
                 Overlay::Source(s) if s.symbols.is_some() => &[
-                    ("ジャンプ元に戻る", "Esc"), ("ファイル内検索", "/"), ("検索結果に戻る", "q"),
+                    ("全ファイルで開く", "Ctrl+G"), ("ジャンプ元に戻る", "Esc"), ("ファイル内検索", "/"), ("検索結果に戻る", "q"),
                 ],
                 Overlay::Source(s) if s.from_diff => &[("差分に戻る", "A"), ("ファイル内検索", "/"), ("定義を探す", "gd")],
                 Overlay::Source(_) => &[("ファイル内検索", "/")],
@@ -1315,7 +1364,7 @@ impl App {
             guide.spans.extend([Span::raw(spacing), label, binding]);
         }
         frame.render_widget(
-            Paragraph::new(vec![comparison_line, Line::raw(progress), guide])
+            Paragraph::new(vec![comparison_line, progress, guide])
                 .style(Style::default().fg(Color::Cyan)),
             sections[0],
         );
@@ -1351,6 +1400,8 @@ impl App {
                     (
                         if self.esc_armed {
                             "もう一度 Esc を押すとファイル一覧へ戻ります".into()
+                        } else if self.browser_reveal_pending() {
+                            "全ファイルを読み込み中…".into()
                         } else if self.browser_loading_source() || self.head_source_job.is_some() {
                             "ソースを読み込み中…".into()
                         } else if let Some(find) = source_find {
@@ -1719,10 +1770,11 @@ impl App {
             let new = line.new_line.map_or(String::new(), |n| n.to_string());
             let text = clean(&line.text);
             // 追加・削除は行番号の横の印と背景色で示し、コードの文字は通常の色で読めるようにする。
-            let text_color = if line.kind == LineKind::Header {
-                color
-            } else {
-                Color::Gray
+            let changed = matches!(line.kind, LineKind::Added | LineKind::Removed);
+            let text_color = match line.kind {
+                LineKind::Header => color,
+                LineKind::Added | LineKind::Removed => self.diff_theme.foreground(),
+                LineKind::Context => Color::Gray,
             };
             let style = if line.kind != LineKind::Header
                 && !self.query.is_empty()
@@ -1730,7 +1782,11 @@ impl App {
             {
                 Style::default()
                     .fg(text_color)
-                    .bg(Color::DarkGray)
+                    .bg(if changed {
+                        self.diff_theme.search_background()
+                    } else {
+                        Color::DarkGray
+                    })
                     .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(text_color)
@@ -1742,9 +1798,16 @@ impl App {
             let line_colors = colors
                 .and_then(|colors| colors.get(line_index))
                 .and_then(Option::as_ref);
-            let code = code_line(&text, line_colors, style);
-            let code = intraline::emphasize_changes(code, &file.lines, line_index);
-            lines.push(code);
+            let mut code = code_line(&text, line_colors, style);
+            if changed {
+                self.diff_theme.recolor_tokens(&mut code.spans);
+            }
+            lines.push(intraline::emphasize_changes(
+                code,
+                &file.lines,
+                line_index,
+                self.diff_theme,
+            ));
         }
         let columns = Layout::horizontal([
             Constraint::Length((digits * 2 + 4) as u16),
@@ -1774,10 +1837,8 @@ impl App {
             .take(usize::from(inner.height))
             .enumerate()
         {
-            let background = match line.kind {
-                LineKind::Added => intraline::ADDED_LINE,
-                LineKind::Removed => intraline::REMOVED_LINE,
-                LineKind::Header | LineKind::Context => continue,
+            let Some(background) = self.diff_theme.line_background(line.kind) else {
+                continue;
             };
             let row = Rect::new(
                 code_area.x,
@@ -1914,7 +1975,7 @@ impl App {
         frame.render_widget(
             panel(
                 &format!(
-                    "{}  Tab:切替 ↑↓:選択 Enter:開く Esc:差分へ",
+                    "{}  Tab:切替 j/k:選択 t:テスト除外 Enter:開く Esc:差分へ",
                     if tab == 0 { "参照元" } else { "参照先" }
                 ),
                 true,
@@ -1922,10 +1983,10 @@ impl App {
             area,
         );
         let references = self.current().and_then(|file| {
-            let (commit, path) = self.comparison.files[file].source(&self.comparison);
-            self.indexes.get(commit).map(|index| index.for_file(path))
+            let (commit, _) = self.comparison.files[file].source(&self.comparison);
+            self.indexes.get(commit)
         });
-        let note_height = if references.as_ref().is_some_and(|refs| refs.note.is_some()) {
+        let note_height = if references.and_then(ReferenceIndex::note).is_some() {
             if area.height >= 16 {
                 4
             } else {
@@ -1957,6 +2018,10 @@ impl App {
             regions[3],
             &[
                 ("開く", MouseAction::Key(KeyCode::Enter)),
+                (
+                    test_filter_label(self.exclude_test_refs),
+                    MouseAction::ToggleTestReferences,
+                ),
                 ("戻る", MouseAction::Key(KeyCode::Esc)),
             ],
         );
@@ -1976,7 +2041,7 @@ impl App {
             );
             return;
         };
-        if let Some(note) = references.note.as_deref() {
+        if let Some(note) = references.note() {
             frame.render_widget(
                 Paragraph::new(clean(note))
                     .style(Style::default().fg(Color::Gray))
@@ -1984,25 +2049,21 @@ impl App {
                 regions[1],
             );
         }
-        let list = if tab == 0 {
-            references.incoming
-        } else {
-            references.outgoing
-        };
-        if list.is_empty() {
+        let items: Vec<ListItem> = self
+            .references(tab)
+            .map(|reference| {
+                ListItem::new(format!(
+                    "{}:{}  {}",
+                    clean(&reference.path),
+                    reference.line,
+                    clean(&reference.text)
+                ))
+            })
+            .collect();
+        if items.is_empty() {
             frame.render_widget(Paragraph::new("該当する参照はありません"), result_area);
         } else {
-            let items: Vec<ListItem> = list
-                .iter()
-                .map(|reference| {
-                    ListItem::new(format!(
-                        "{}:{}  {}",
-                        clean(&reference.path),
-                        reference.line,
-                        clean(&reference.text)
-                    ))
-                })
-                .collect();
+            let count = items.len();
             let mut state = ListState::default().with_selected(Some(selected.min(items.len() - 1)));
             frame.render_stateful_widget(
                 List::new(items).highlight_style(selected_style()),
@@ -2012,7 +2073,7 @@ impl App {
             self.register_list_rows(
                 result_area,
                 state.offset(),
-                list.len().saturating_sub(state.offset()),
+                count.saturating_sub(state.offset()),
             );
         }
     }
@@ -2106,7 +2167,10 @@ impl App {
         self.record_code_viewport(inner, source.offset, source.horizontal, &lines, prefixes);
         frame.render_widget(Paragraph::new(lines).scroll((0, source.horizontal)), inner);
         let buttons: &[_] = if source.symbols.is_some() {
-            &[("ジャンプ元へ戻る", MouseAction::Key(KeyCode::Esc))]
+            &[
+                ("全ファイルで開く", MouseAction::RevealInBrowser),
+                ("ジャンプ元へ戻る", MouseAction::Key(KeyCode::Esc)),
+            ]
         } else {
             &[("戻る", MouseAction::Key(KeyCode::Char('q')))]
         };
@@ -2144,6 +2208,20 @@ fn job_result<T>(job: &Job<T>) -> Option<std::result::Result<T, String>> {
         Ok(result) => Some(result),
         Err(TryRecvError::Empty) => None,
         Err(TryRecvError::Disconnected) => Some(Err("読み込み処理が終了しました".into())),
+    }
+}
+
+fn is_test_filter_key(key: KeyEvent, browsing_results: bool) -> bool {
+    key.code == KeyCode::Char('t')
+        && (key.modifiers == KeyModifiers::CONTROL
+            || (browsing_results && key.modifiers == KeyModifiers::NONE))
+}
+
+fn test_filter_label(exclude: bool) -> &'static str {
+    if exclude {
+        "テスト除外:ON"
+    } else {
+        "テスト除外:OFF"
     }
 }
 
@@ -2195,6 +2273,14 @@ fn clean(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
+}
+
+fn line_change_spans(counts: LineChanges) -> [Span<'static>; 3] {
+    [
+        Span::styled(format!("+{}", counts.added), Style::default().fg(Color::Green)),
+        Span::raw(" "),
+        Span::styled(format!("-{}", counts.removed), Style::default().fg(Color::Red)),
+    ]
 }
 
 fn panel(title: &str, focused: bool) -> Block<'static> {
@@ -2325,12 +2411,8 @@ mod tests {
         let viewed = ViewedStore::load_at(path.clone(), path.join("viewed.json")).unwrap();
         let files = ["a.rs", "b.rs", "c.rs"]
             .iter()
-            .map(|path| FileDiff {
-                old_path: (*path).into(),
-                new_path: (*path).into(),
-                status: 'M',
-                digest: "digest".into(),
-                lines: vec![
+            .map(|path| {
+                let lines = vec![
                     DiffLine {
                         kind: LineKind::Removed,
                         text: "old needle".into(),
@@ -2349,7 +2431,8 @@ mod tests {
                         old_line: Some(13),
                         new_line: Some(13),
                     },
-                ],
+                ];
+                FileDiff::new((*path).into(), (*path).into(), 'M', "digest".into(), lines)
             })
             .collect();
         let app = App {
@@ -2387,12 +2470,14 @@ mod tests {
             refs: Vec::new(),
             refs_job: None,
             indexes: HashMap::new(),
+            exclude_test_refs: false,
             index_job: None,
             index_error: None,
             page_height: 10,
             help_max: 0,
             help_page: 1,
             history: Default::default(),
+            diff_theme: Default::default(),
             colors: VecDeque::new(),
             result_preview: Default::default(),
             colors_job: None,
@@ -2546,6 +2631,35 @@ mod tests {
         assert_eq!(app.diff_offset, 0);
         assert_eq!(app.horizontal, 8);
         assert!(app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+    }
+
+    #[test]
+    fn header_shows_comparison_and_open_file_line_counts() {
+        use ratatui::backend::TestBackend;
+        let (_fixture, mut app) = app();
+        app.comparison.files[1].line_changes.added = 4;
+        let mut terminal = Terminal::new(TestBackend::new(70, 20)).unwrap();
+        let mut header = |app: &mut App| {
+            let frame = terminal.draw(|frame| app.draw(frame)).unwrap();
+            (0..70)
+                .map(|x| frame.buffer[(x, 1)].symbol())
+                .collect::<String>()
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect::<String>()
+        };
+        assert!(header(&mut app).contains("全体+6-3このファイル+1-1"));
+        app.file_browser.query = "b.rs".into();
+        assert!(header(&mut app).contains("全体+6-3このファイル+4-1"));
+        app.overlay = Overlay::Source(Source::new(
+            "headcommit".into(), "plain.txt".into(), 1, "unchanged".into(),
+        ));
+        assert!(header(&mut app).contains("全体+6-3このファイル+0-0"));
+        app.comparison.files[1].old_path = "old.rs".into();
+        app.overlay = Overlay::Source(Source::new(
+            "basecommit".into(), "old.rs".into(), 1, "old".into(),
+        ));
+        assert!(header(&mut app).contains("全体+6-3このファイル+4-1"));
     }
 
     #[test]
@@ -2814,8 +2928,18 @@ mod tests {
                 None,
             ],
         ));
-        app.query = "new".into();
         let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        for (symbol, background) in [("v", intraline::ADDED_LINE), ("o", intraline::REMOVED_LINE)] {
+            assert!(buffer.content.iter().any(|cell| cell.symbol() == symbol
+                && cell.fg == intraline::CODE_FOREGROUND
+                && cell.bg == background));
+        }
+        assert!(buffer.content.iter().any(|cell| cell.symbol() == "n"
+            && cell.fg == Color::Magenta));
+
+        app.query = "new".into();
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let buffer = terminal.backend().buffer();
         assert!(buffer.content.iter().any(|cell| cell.symbol() == "n"
@@ -2839,6 +2963,46 @@ mod tests {
             rows.iter().any(|row| row.contains("12 + value")),
             "{rows:?}"
         );
+    }
+
+    #[test]
+    fn light_diff_colors_the_whole_row_and_distinguishes_inline_edits() {
+        use ratatui::backend::TestBackend;
+        let (_fixture, mut app) = app();
+        app.diff_theme = intraline::DiffTheme::Light;
+        app.comparison.files[0].lines[0].text = "terms: 7,".into();
+        app.comparison.files[0].lines[1].text = "terms: 7.6,".into();
+        let key = app.color_key(0);
+        app.colors.push_back((
+            key,
+            vec![
+                None,
+                Some(vec![
+                    Span::raw("terms: "),
+                    Span::styled("7.6", Style::default().fg(highlight::CONSTANT)),
+                    Span::raw(","),
+                ]),
+                None,
+            ],
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let added = Color::Rgb(230, 249, 235);
+        let removed = Color::Rgb(255, 235, 233);
+        let (x, y) = (0..20)
+            .flat_map(|y| (0..100).map(move |x| (x, y)))
+            .find(|&(x, y)| buffer[(x, y)].symbol() == "t" && buffer[(x, y)].bg == added)
+            .unwrap();
+        assert_eq!(buffer[(x, y - 1)].bg, removed);
+        assert_eq!(buffer[(x, y)].fg, Color::Rgb(31, 35, 40));
+        assert!(buffer.content.iter().filter(|cell| cell.bg == added).count() > 30);
+        assert_eq!(buffer[(x + 7, y)].symbol(), "7");
+        assert_eq!(buffer[(x + 7, y)].bg, added);
+        assert_eq!(buffer[(x + 8, y)].symbol(), ".");
+        assert_eq!(buffer[(x + 8, y)].bg, Color::Rgb(173, 228, 190));
+        assert_eq!(buffer[(x + 9, y)].fg, Color::Rgb(124, 53, 14));
+        assert_eq!(buffer[(x, y + 1)].bg, Color::Reset);
     }
 
     #[test]

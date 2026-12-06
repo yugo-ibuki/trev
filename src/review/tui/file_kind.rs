@@ -2,7 +2,7 @@
 //! 色はシンタックスハイライトの配色にそろえる。
 use ratatui::style::Style;
 
-use crate::review::highlight;
+use crate::review::{highlight, test_paths};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileKind {
@@ -22,9 +22,6 @@ const DOCUMENT_EXTENSIONS: &[&str] = &["md", "mdx", "markdown", "rst", "adoc", "
 
 /// 拡張子がなくてもドキュメントとみなすファイル名
 const DOCUMENT_NAMES: &[&str] = &["readme", "changelog", "license", "contributing", "authors"];
-
-/// テストのファイルを置く慣習のフォルダ名
-const TEST_FOLDERS: &[&str] = &["test", "tests", "__tests__", "spec", "specs", "testing"];
 
 fn kind(path: &str) -> FileKind {
     let lower = path.to_lowercase();
@@ -47,36 +44,11 @@ fn kind(path: &str) -> FileKind {
     if !CODE_EXTENSIONS.contains(&extension) {
         return FileKind::Other;
     }
-    let mut folders: Vec<&str> = lower.split('/').collect();
-    folders.pop();
-    for folder in folders {
-        if TEST_FOLDERS.contains(&folder) {
-            return FileKind::Test;
-        }
-    }
-    // a_test.go / a_test.dart / a_spec.rb、a.test.ts / a.spec.tsx、test_a.py、ATest.java など
-    let is_test_name = stem.ends_with("_test")
-        || stem.ends_with("_spec")
-        || stem.ends_with(".test")
-        || stem.ends_with(".spec")
-        || stem.starts_with("test_")
-        || is_camel_test(path);
-    if is_test_name {
+    if test_paths::is_test_path(path) {
         FileKind::Test
     } else {
         FileKind::Code
     }
-}
-
-/// `FooTest.java` や `FooTests.swift` のように、大文字の Test で終わる名前か。
-fn is_camel_test(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or_default();
-    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
-    stem.len() > 4 && (stem.ends_with("Test") || stem.ends_with("Tests"))
-}
-
-pub(super) fn is_test_file(path: &str) -> bool {
-    kind(path) == FileKind::Test
 }
 
 /// ファイル名に付ける色。コードは青、テストは緑、ドキュメントは黄。それ以外は付けない。

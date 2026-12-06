@@ -1,6 +1,9 @@
 //! 名前検索は既存の検索結果・ソース描画を使い、戻る場所を保持する。
 use super::*;
-use crate::review::{all_files::{ContentHit, ContentResults}, symbols};
+use crate::review::{
+    all_files::{ContentHit, ContentResults},
+    symbols, test_paths,
+};
 
 pub(super) struct Symbols {
     commit: String,
@@ -9,6 +12,8 @@ pub(super) struct Symbols {
     query: String,
     caret: SearchCaret,
     editing: bool,
+    exclude_tests: bool,
+    refresh_scope: bool,
     selected: usize,
     submitted: Option<(SymbolMode, String)>,
     results: Option<ContentResults>,
@@ -57,6 +62,19 @@ impl PickLine {
 }
 
 impl SymbolPicker {
+    pub(super) fn select_name_at(&mut self, row: usize, byte: usize) -> bool {
+        let Some(token) = self
+            .lines
+            .get(row)
+            .and_then(|line| line.ranges.iter().position(|range| range.contains(&byte)))
+        else {
+            return false;
+        };
+        self.selected = row;
+        self.token = token;
+        true
+    }
+
     fn selected_name(&self) -> Option<&str> {
         let line = self.lines.get(self.selected)?;
         let range = line.ranges.get(self.token)?;
@@ -115,6 +133,8 @@ impl Symbols {
             query: String::new(),
             caret: SearchCaret::default(),
             editing: true,
+            exclude_tests: false,
+            refresh_scope: false,
             selected: 0,
             submitted: None,
             results: None,
@@ -132,6 +152,7 @@ impl Symbols {
     }
 
     fn invalidate(&mut self) {
+        self.refresh_scope = false;
         self.jump_from = None;
         self.selected = 0;
         self.submitted = None;
@@ -159,6 +180,7 @@ impl App {
         origin: Option<Box<Source>>,
     ) {
         let mut search = Symbols::new(commit, path, mode, origin);
+        search.exclude_tests = self.exclude_test_refs;
         search.query = name;
         self.submit_symbols(&mut search);
         self.overlay = Overlay::Symbols(Box::new(search));
@@ -170,13 +192,15 @@ impl App {
         let path = search.path.clone();
         let query = search.query.clone();
         let mode = search.mode;
+        let exclude_tests = search.exclude_tests;
         let (tx, rx) = mpsc::channel();
+        search.refresh_scope = false;
         search.submitted = Some((mode, query.clone()));
         search.editing = false;
         search.error = None;
         std::thread::spawn(move || {
             let _ = tx.send(
-                symbols::find(&repository, &commit, &path, &query, mode)
+                symbols::find(&repository, &commit, &path, &query, mode, exclude_tests)
                     .map_err(|error| format!("{error:#}")),
             );
         });
@@ -483,6 +507,7 @@ impl App {
             file.source(&self.comparison)
         };
         let mut search = Symbols::new(commit.into(), path.into(), mode, None);
+        search.exclude_tests = self.exclude_test_refs;
         if let Some((_, query)) = selection {
             search.query = query;
         }
@@ -501,6 +526,7 @@ impl App {
             mode,
             Some(Box::new(source)),
         );
+        search.exclude_tests = self.exclude_test_refs;
         if let Some(query) = query {
             search.query = query;
         }
@@ -523,7 +549,7 @@ impl App {
                     Ok(mut results) => {
                         if mode == SymbolMode::Usages {
                             (results.hits, search.other_hits) = results.hits.into_iter()
-                                .partition(|hit| !file_kind::is_test_file(&hit.path));
+                                .partition(|hit| !test_paths::is_test_path(&hit.path));
                             search.showing_tests = false;
                         }
                         search.results = Some(results);
@@ -557,6 +583,10 @@ impl App {
             }
             changed = true;
         }
+        if search.refresh_scope && search.job.is_none() {
+            self.submit_symbols(&mut search);
+            changed = true;
+        }
         self.overlay = Overlay::Symbols(search);
         changed
     }
@@ -568,6 +598,20 @@ impl App {
                     self.overlay = Overlay::Source(*source);
                 }
                 return;
+            }
+            _ if is_test_filter_key(key, !search.editing && search.mode != SymbolMode::Usages) => {
+                search.exclude_tests = !search.exclude_tests;
+                self.exclude_test_refs = search.exclude_tests;
+                search.invalidate();
+                if !search.editing && !search.query.is_empty() {
+                    if search.job.is_none() {
+                        self.submit_symbols(&mut search);
+                    } else {
+                        // Drain the previous scope's job before replacing it. Its results
+                        // can't be applied because invalidate() cleared submitted.
+                        search.refresh_scope = true;
+                    }
+                }
             }
             KeyCode::Tab | KeyCode::BackTab => {
                 search.mode = match search.mode {
@@ -584,12 +628,22 @@ impl App {
             KeyCode::Char('j') if !search.editing && key.modifiers == KeyModifiers::NONE => {
                 search.selected = shifted(search.selected, 1, search.count());
             }
-            KeyCode::Char('t') if !search.editing && search.mode == SymbolMode::Usages => {
+            KeyCode::Char('t')
+                if key.modifiers == KeyModifiers::NONE && !search.editing
+                    && search.mode == SymbolMode::Usages && !search.exclude_tests =>
+            {
                 if let Some(results) = &mut search.results {
                     std::mem::swap(&mut results.hits, &mut search.other_hits);
                     search.showing_tests = !search.showing_tests;
                     search.selected = 0;
                     search.source_job = None;
+                }
+            }
+            KeyCode::Char('g') if key.modifiers == KeyModifiers::CONTROL && !search.editing => {
+                if let Some(hit) = search.results.as_ref().and_then(|r| r.hits.get(search.selected)) {
+                    if self.request_browser_reveal(&search.commit, &hit.path, hit.line) {
+                        return;
+                    }
                 }
             }
             KeyCode::Char('/') if !search.editing => search.editing = true,
@@ -719,7 +773,9 @@ impl App {
         if !search.editing {
             self.register_click(regions[1], MouseAction::Key(KeyCode::Char('/')));
         }
-        let message = if let Some(error) = &search.error {
+        let message = if self.browser_reveal_pending() {
+            Some("全ファイルを読み込み中…".into())
+        } else if let Some(error) = &search.error {
             Some(clean(error))
         } else if search.source_job.is_some() {
             Some("ソースを読み込み中…".into())
@@ -777,13 +833,28 @@ impl App {
             "開く"
         };
         let mut buttons = vec![(action, MouseAction::Key(KeyCode::Enter))];
+        if !search.editing && search.count() > 0 {
+            buttons.push(("全ファイルで開く", MouseAction::RevealInBrowser));
+        }
+        buttons.extend([
+            (
+                test_filter_label(search.exclude_tests),
+                MouseAction::ToggleTestReferences,
+            ),
+            ("戻る", MouseAction::Key(KeyCode::Esc)),
+        ]);
         let group_label;
-        if search.mode == SymbolMode::Usages && search.results.is_some() && !search.editing {
-            let (active, other) = if search.showing_tests { ("テスト", "処理") } else { ("処理", "テスト") };
+        if search.mode == SymbolMode::Usages && !search.exclude_tests
+            && search.results.is_some() && !search.editing
+        {
+            let (active, other) = if search.showing_tests {
+                ("テスト", "処理")
+            } else {
+                ("処理", "テスト")
+            };
             group_label = format!("{active} {}件 表示中 / t:{other} {}件", search.count(), search.other_hits.len());
             buttons.push((&group_label, MouseAction::Key(KeyCode::Char('t'))));
         }
-        buttons.push(("戻る", MouseAction::Key(KeyCode::Esc)));
         self.draw_click_buttons(frame, regions[3], &buttons);
         let limit = if search
             .results
@@ -794,7 +865,7 @@ impl App {
         } else {
             ""
         };
-        frame.render_widget(Paragraph::new(format!("名前と構文による候補です。同名の別要素を含む場合があります。{limit}\nTab:定義/使用箇所 j/k・↑↓:移動 /:検索語を編集 Enter:検索/開く Esc:戻る")).wrap(Wrap { trim: false }), regions[4]);
+        frame.render_widget(Paragraph::new(format!("名前と構文による候補です。同名の別要素を含む場合があります。{limit}\nTab:定義/使用箇所 j/k・↑↓:移動 /:検索語を編集\nCtrl+T:テスト除外 / 使用箇所でt:処理・テスト Ctrl+G:全ファイルで開く Enter:検索/開く Esc:戻る")).wrap(Wrap { trim: false }), regions[4]);
     }
 }
 
@@ -823,7 +894,32 @@ mod tests {
     }
 
     #[test]
-    fn arrows_preview_results_and_single_click_opens_the_selected_file() {
+    fn ctrl_g_requests_the_browser_from_results_and_opened_symbol_source() {
+        let (_fixture, mut app) = super::super::tests::app();
+        let mut search = Symbols::new("headcommit".into(), "a.rs".into(), SymbolMode::Usages, None);
+        search.editing = false;
+        search.results = Some(ContentResults {
+            hits: vec![ContentHit { path: "b.rs".into(), line: 12, text: "needle".into() }],
+            truncated: false,
+        });
+        app.overlay = Overlay::Symbols(Box::new(search));
+        let key = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL);
+        assert!(!app.key(key));
+        assert!(app.browser_reveal_pending());
+        let Overlay::Symbols(search) = std::mem::replace(&mut app.overlay, Overlay::None) else {
+            panic!("results should remain open while the browser loads");
+        };
+        let mut source = Source::new("headcommit".into(), "b.rs".into(), 1, "needle".into());
+        source.symbols = Some(search);
+        app.overlay = Overlay::Source(source);
+        assert!(!app.key(key));
+        assert!(app.browser_reveal_pending());
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.browser_reveal_pending());
+    }
+
+    #[test]
+    fn arrows_and_clicks_select_results_and_enter_opens_the_file() {
         use ratatui::backend::TestBackend;
         for mode in [SymbolMode::Definitions, SymbolMode::Usages] {
             let (_fixture, mut app) = super::super::tests::app();
@@ -862,6 +958,8 @@ mod tests {
                 .find_map(|(rect, action)| (*action == MouseAction::SelectRow(0)).then_some(*rect))
                 .unwrap();
             assert!(click(&mut app, rect.x, rect.y, KeyModifiers::NONE));
+            assert!(matches!(&app.overlay, Overlay::Symbols(s) if s.selected == 0 && s.source_job.is_none()));
+            press(&mut app, KeyCode::Enter);
             assert!(
                 matches!(&app.overlay, Overlay::Symbols(s) if s.source_job.as_ref().is_some_and(|(path, line, _)| path == "first.rs" && *line == 3))
             );
@@ -869,7 +967,7 @@ mod tests {
     }
 
     #[test]
-    fn mouse_search_keeps_removed_head_and_source_origins() {
+    fn click_then_gd_and_shift_click_keep_removed_head_and_source_origins() {
         let (_fixture, mut app) = super::super::tests::app();
         app.record_code_viewport(
             Rect::new(10, 10, 30, 2),
@@ -879,6 +977,9 @@ mod tests {
             vec![0, 0],
         );
         assert!(click(&mut app, 14, 10, KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Overlay::None));
+        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('d'));
         let Overlay::Symbols(search) = &app.overlay else {
             panic!()
         };
@@ -904,6 +1005,9 @@ mod tests {
         );
         assert!(!click(&mut app, 10, 10, KeyModifiers::NONE));
         assert!(click(&mut app, 21, 10, KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Overlay::Source(_)));
+        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('d'));
         let Overlay::Symbols(search) = &app.overlay else {
             panic!()
         };
@@ -929,6 +1033,8 @@ mod tests {
             vec![11],
         );
         assert!(click(&mut app, 12, 0, KeyModifiers::NONE));
+        assert!(matches!(&app.overlay, Overlay::SymbolPicker(picker) if picker.selected_name() == Some("名前")));
+        press(&mut app, KeyCode::Enter);
         let Overlay::Symbols(search) = &app.overlay else {
             panic!()
         };
@@ -966,9 +1072,9 @@ mod tests {
             &[Line::from("// name"), Line::from("let s = \"name\";")],
             vec![0, 0],
         );
-        assert!(!click(&mut app, 4, 0, KeyModifiers::NONE));
-        assert!(!click(&mut app, 10, 1, KeyModifiers::NONE));
-        assert!(!click(&mut app, 3, 1, KeyModifiers::NONE));
+        assert!(!click(&mut app, 4, 0, KeyModifiers::SHIFT));
+        assert!(!click(&mut app, 10, 1, KeyModifiers::SHIFT));
+        assert!(!click(&mut app, 3, 1, KeyModifiers::SHIFT));
         app.mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 4,
@@ -1394,6 +1500,38 @@ mod tests {
         assert!(matches!(&app.overlay, Overlay::Symbols(search) if search.query == "needlejk" && search.editing));
         press(&mut app, KeyCode::Enter);
         assert!(matches!(&app.overlay, Overlay::Symbols(search) if !search.editing && search.job.is_some()));
+    }
+
+    #[test]
+    fn toggling_test_scope_refreshes_results_without_accepting_the_previous_job() {
+        let (_fixture, mut app) = super::super::tests::app();
+        let mut search = Symbols::new("headcommit".into(), "a.rs".into(), SymbolMode::Usages, None);
+        search.query = "needle".into();
+        search.editing = false;
+        search.submitted = Some((SymbolMode::Usages, search.query.clone()));
+        let (tx, rx) = mpsc::channel();
+        search.job = Some((SymbolMode::Usages, search.query.clone(), rx));
+        app.overlay = Overlay::Symbols(Box::new(search));
+        assert!(!app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)));
+        assert!(app.exclude_test_refs);
+        assert!(matches!(&app.overlay, Overlay::Symbols(s) if s.exclude_tests && s.refresh_scope));
+        tx.send(Ok(ContentResults {
+            hits: vec![ContentHit {
+                path: "a.test.rs".into(),
+                line: 1,
+                text: "needle".into(),
+            }],
+            truncated: false,
+        }))
+        .unwrap();
+        assert!(app.poll_symbols());
+        assert!(matches!(&app.overlay, Overlay::Symbols(s)
+            if s.query == "needle" && s.exclude_tests && !s.refresh_scope && s.job.is_some() && s.results.is_none()));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('d'));
+        assert!(matches!(&app.overlay, Overlay::Symbols(s) if s.exclude_tests && s.editing));
+        press(&mut app, KeyCode::Char('t'));
+        assert!(matches!(&app.overlay, Overlay::Symbols(s) if s.query == "t"));
     }
 
     #[test]

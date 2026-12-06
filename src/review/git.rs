@@ -35,6 +35,23 @@ pub(super) struct Comparison {
     pub(super) worktree: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct LineChanges {
+    pub(super) added: usize,
+    pub(super) removed: usize,
+}
+
+impl Comparison {
+    pub(super) fn line_changes(&self) -> LineChanges {
+        let mut total = LineChanges::default();
+        for file in &self.files {
+            total.added += file.line_changes.added;
+            total.removed += file.line_changes.removed;
+        }
+        total
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct FileDiff {
     pub(super) old_path: String,
@@ -42,9 +59,36 @@ pub(super) struct FileDiff {
     pub(super) status: char,
     pub(super) digest: String,
     pub(super) lines: Vec<DiffLine>,
+    // Original patch counts, unchanged when the TUI expands or folds context.
+    pub(super) line_changes: LineChanges,
 }
 
 impl FileDiff {
+    pub(super) fn new(
+        old_path: String,
+        new_path: String,
+        status: char,
+        digest: String,
+        lines: Vec<DiffLine>,
+    ) -> Self {
+        let mut line_changes = LineChanges::default();
+        for line in &lines {
+            match line.kind {
+                LineKind::Added => line_changes.added += 1,
+                LineKind::Removed => line_changes.removed += 1,
+                LineKind::Header | LineKind::Context => {}
+            }
+        }
+        Self {
+            old_path,
+            new_path,
+            status,
+            digest,
+            lines,
+            line_changes,
+        }
+    }
+
     pub(super) fn path(&self) -> &str {
         if self.status == 'D' {
             &self.old_path
@@ -282,13 +326,13 @@ impl Repository {
                 new_path.as_bytes(),
                 patch.as_bytes(),
             ]);
-            files.push(FileDiff {
+            files.push(FileDiff::new(
                 old_path,
                 new_path,
                 status,
                 digest,
-                lines: parse_lines(&patch)?,
-            });
+                parse_lines(&patch)?,
+            ));
         }
         Ok(Comparison {
             base: base.into(),
@@ -633,7 +677,9 @@ mod tests {
         let repo = f.repo();
         let c = repo.compare("main", "feature").unwrap();
         assert_eq!(c.files.len(), 3);
+        assert_eq!(c.line_changes(), LineChanges { added: 2, removed: 2 });
         let renamed = c.files.iter().find(|file| file.status == 'R').unwrap();
+        assert_eq!(renamed.line_changes, LineChanges { added: 1, removed: 1 });
         assert_eq!(renamed.old_path, "元 名前.txt");
         assert_eq!(renamed.path(), "新 名前.txt");
         let added = renamed
@@ -668,6 +714,9 @@ mod tests {
         f.commit();
         let repo = f.repo();
         let before = repo.compare("main", "HEAD").unwrap();
+        assert_eq!(before.line_changes(), LineChanges { added: 1, removed: 1 });
+        let binary = before.files.iter().find(|file| file.path() == "binary").unwrap();
+        assert_eq!(binary.line_changes, LineChanges::default());
         f.write("unrelated", b"extra\n");
         f.commit();
         let after = repo.compare("main", "HEAD").unwrap();

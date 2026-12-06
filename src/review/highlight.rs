@@ -23,7 +23,11 @@ fn extension(path: &str) -> Option<&'static str> {
     let (_, extension) = filename.rsplit_once('.')?;
     match extension.to_ascii_lowercase().as_str() {
         "ts" | "mts" | "cts" => Some("ts"),
-        "tsx" => Some("tsx"),
+        // 同梱の JSX 対応文法は TSX として登録されている。
+        "tsx" | "jsx" => Some("tsx"),
+        "js" | "mjs" | "cjs" => Some("js"),
+        "html" | "htm" => Some("html"),
+        "css" => Some("css"),
         "dart" => Some("dart"),
         "rs" => Some("rs"),
         "py" | "pyw" | "pyi" => Some("py"),
@@ -85,6 +89,10 @@ fn theme() -> &'static Theme {
                 "variable.language, support.macro, entity.name.macro, meta.annotation, meta.attribute, entity.other.attribute-name, storage.type.annotation",
                 8,
             ),
+            // HTML / JSX のタグ名、CSS のセレクターとプロパティ名
+            ("entity.name.tag", 5),
+            ("entity.other.attribute-name.class.css, entity.other.attribute-name.id.css", 5),
+            ("support.type.property-name.css, meta.property-name.css", 4),
             // JSON: 値の文字列と見分けられるよう、キーは別の色にする
             ("meta.mapping.key string", 8),
             // Markdown
@@ -263,11 +271,15 @@ mod tests {
     fn real_grammars_color_keywords_strings_and_comments() {
         for (path, text) in [
             ("a.ts", "const name: string = \"猫\"; // comment"),
+            ("a.js", "const name = \"猫\"; // comment"),
+            ("a.MJS", "export const name = \"猫\"; // comment"),
+            ("a.CJS", "const name = require(\"pkg\"); // comment"),
+            ("a.JSX", "const node = <div title=\"猫\" />; // comment"),
             ("a.dart", "final name = \"猫\"; // comment"),
             ("a.rs", "let name = \"猫\"; // comment"),
             ("a.py", "return \"猫\" # comment"),
         ] {
-            let result = source(path, text).unwrap();
+            let result = source(path, text).unwrap_or_else(|| panic!("no grammar for {path}"));
             assert_eq!(body(&result[0]), text);
             for color in [KEYWORD, STRING, COMMENT] {
                 assert!(
@@ -276,6 +288,49 @@ mod tests {
                 );
             }
             assert!(result[0].iter().all(|span| span.style.bg.is_none()));
+        }
+    }
+
+    #[test]
+    fn html_and_css_color_markup_and_stylesheet_tokens() {
+        let html = "<article title=\"猫\">Hi</article><!-- note -->";
+        for path in ["index.html", "index.HTM"] {
+            let spans = &source(path, html).unwrap()[0];
+            assert_eq!(body(spans), html);
+            for (token, color) in [
+                ("article", FUNCTION),
+                ("title", SPECIAL),
+                ("猫", STRING),
+                ("note", COMMENT),
+            ] {
+                assert!(
+                    spans
+                        .iter()
+                        .any(|span| span.content.contains(token) && span.style.fg == Some(color)),
+                    "{path}: {token} {spans:?}"
+                );
+            }
+        }
+        let jsx = source("card.jsx", "const node = <article title=\"x\" />;").unwrap();
+        assert!(jsx[0]
+            .iter()
+            .any(|span| span.content == "article" && span.style.fg == Some(FUNCTION)));
+
+        let css = ".card { color: red; margin: 12px; } /* note */";
+        let spans = &source("site.CSS", css).unwrap()[0];
+        assert_eq!(body(spans), css);
+        for (token, color) in [
+            ("card", FUNCTION),
+            ("color", TYPE),
+            ("12", CONSTANT),
+            ("note", COMMENT),
+        ] {
+            assert!(
+                spans
+                    .iter()
+                    .any(|span| span.content.contains(token) && span.style.fg == Some(color)),
+                "css: {token} {spans:?}"
+            );
         }
     }
 
@@ -403,19 +458,19 @@ mod tests {
             old_line,
             new_line,
         };
-        let mut file = FileDiff {
-            old_path: "old.rs".into(),
-            new_path: "new.py".into(),
-            status: 'R',
-            digest: String::new(),
-            lines: vec![
+        let mut file = FileDiff::new(
+            "old.rs".into(),
+            "new.py".into(),
+            'R',
+            String::new(),
+            vec![
                 line(LineKind::Header, "@@ -6,2 +6,3 @@", None, None),
                 line(LineKind::Removed, "inside old", Some(6), None),
                 line(LineKind::Added, "inside new", None, Some(6)),
                 line(LineKind::Context, "shared context", Some(7), Some(7)),
                 line(LineKind::Added, "return \"猫\"", None, Some(9)),
             ],
-        };
+        );
         let result = diff(&repo, &old, &head, &file);
         assert!(result[0].is_none());
         assert!(result[1]
@@ -453,4 +508,3 @@ mod tests {
         assert!(diff(&repo, &old, &head, &file).iter().all(Option::is_none));
     }
 }
-
