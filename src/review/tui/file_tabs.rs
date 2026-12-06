@@ -175,20 +175,18 @@ impl App {
     pub(super) fn file_tab_key(&mut self, key: KeyEvent) -> bool {
         let toggle = key.code == KeyCode::Char('t') && key.modifiers == KeyModifiers::CONTROL;
         if let Some(index) = self.file_tabs.picker {
-            match key.code {
+            match (key.code, key.modifiers) {
                 _ if toggle => self.file_tabs.picker = None,
-                KeyCode::Esc => self.file_tabs.picker = None,
-                KeyCode::Left => self.file_tabs.picker = Some(index.saturating_sub(1)),
-                KeyCode::Right => {
+                (KeyCode::Esc, _) => self.file_tabs.picker = None,
+                (KeyCode::Left, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => {
+                    self.file_tabs.picker = Some(index.saturating_sub(1))
+                }
+                (KeyCode::Right, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => {
                     self.file_tabs.picker = Some(shifted(index, 1, self.file_tabs.tabs.len()))
                 }
-                KeyCode::Enter => self.open_file_tab(index),
-                KeyCode::Char('x') if key.modifiers == KeyModifiers::NONE => {
-                    self.close_file_tab(index)
-                }
-                KeyCode::Char('o') if key.modifiers == KeyModifiers::NONE => {
-                    self.close_other_file_tabs()
-                }
+                (KeyCode::Enter, _) => self.open_file_tab(index),
+                (KeyCode::Char('x'), KeyModifiers::NONE) => self.close_file_tab(index),
+                (KeyCode::Char('o'), KeyModifiers::NONE) => self.close_other_file_tabs(),
                 _ => {}
             }
             return true;
@@ -218,7 +216,7 @@ impl App {
             "ファイルタブ"
         };
         let keys = if selecting {
-            "←/→ Enter x/o"
+            "j/k ←/→ Enter x/o"
         } else {
             "Ctrl+T:選択"
         };
@@ -364,6 +362,30 @@ mod tests {
         press(&mut app, KeyCode::Char('x'));
         assert!(!app.has_file_tabs());
         assert!(app.focus == Focus::Files);
+    }
+
+    #[test]
+    fn j_and_k_select_the_next_and_previous_tabs() {
+        let (_fixture, mut app) = app();
+        app.pin_file_tab(Target::Diff(0));
+        app.select_page_file(1);
+        app.pin_file_tab(Target::Diff(1));
+
+        pick(&mut app);
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.file_tabs.picker, Some(1));
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.file_tabs.picker, Some(0));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.current(), Some(0));
+
+        pick(&mut app);
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.file_tabs.picker, Some(0));
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.file_tabs.picker, Some(1));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.current(), Some(1));
     }
 
     #[test]
