@@ -412,6 +412,39 @@ impl Repository {
         Ok(text(&sha)?.trim().to_owned())
     }
 
+    pub(super) fn ignored_paths(&self) -> Result<Vec<String>> {
+        let bytes = self.git_bytes(&[
+            "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--",
+        ])?;
+        // A non-UTF-8 local filename should not prevent browsing the remaining paths.
+        Ok(bytes
+            .split(|&byte| byte == 0)
+            .filter(|path| !path.is_empty())
+            .filter_map(|path| std::str::from_utf8(path).ok().map(str::to_owned))
+            .collect())
+    }
+
+    /// Read the local file without writing ignored content to the Git object store.
+    pub(super) fn local_file_text(&self, path: &str) -> Result<String> {
+        let relative = Path::new(path);
+        if !relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            bail!("リポジトリ内のファイルではありません");
+        }
+        let canonical = self.root.join(relative).canonicalize()
+            .context("ローカルファイルを確認できません")?;
+        if !canonical.starts_with(&self.root) || !canonical.is_file() {
+            bail!("リポジトリ内の通常ファイルではありません");
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(canonical)?
+            .take(MAX_SOURCE as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        source_text(&bytes)
+    }
+
     pub(super) fn file_text(&self, commit: &str, path: &str) -> Result<String> {
         let commit = self.resolve(commit)?;
         let object = format!("{commit}:{path}");
@@ -424,11 +457,18 @@ impl Repository {
             bail!("ファイルが大きすぎます（表示上限 1 MB）");
         }
         let bytes = self.git_bytes(&["cat-file", "blob", &object])?;
-        if bytes.contains(&0) {
-            bail!("バイナリファイルはテキスト表示できません");
-        }
-        Ok(text(&bytes)?.to_owned())
+        source_text(&bytes)
     }
+}
+
+fn source_text(bytes: &[u8]) -> Result<String> {
+    if bytes.len() > MAX_SOURCE {
+        bail!("ファイルが大きすぎます（表示上限 1 MB）");
+    }
+    if bytes.contains(&0) {
+        bail!("バイナリファイルはテキスト表示できません");
+    }
+    Ok(text(bytes)?.to_owned())
 }
 
 fn text(bytes: &[u8]) -> Result<&str> {
@@ -700,6 +740,34 @@ mod tests {
         let (commit, path) = deleted.source(&c);
         assert_eq!(repo.file_text(commit, path).unwrap(), "removed\n");
         assert!(repo.compare("--help", "HEAD").is_err());
+    }
+
+    #[test]
+    fn local_ignored_files_are_listed_and_read_without_entering_the_comparison() {
+        let f = Fixture::new();
+        f.write("tracked.log", b"tracked\n");
+        f.commit();
+        f.write(".gitignore", b".env\n*.log\n");
+        f.commit();
+        f.write(".env", b"LOCAL_ONLY=sample\n");
+        f.write("ordinary.txt", b"untracked, not ignored\n");
+        let repo = f.repo();
+        assert_eq!(repo.ignored_paths().unwrap(), vec![".env"]);
+        assert_eq!(repo.local_file_text(".env").unwrap(), "LOCAL_ONLY=sample\n");
+        assert!(repo.local_file_text("../.env").is_err());
+        assert!(repo.file_text("HEAD", ".env").is_err());
+        let comparison = repo.compare_worktree("HEAD").unwrap();
+        assert!(!comparison.files.iter().any(|file| file.path() == ".env"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reading_a_local_symlink_cannot_leave_the_repository() {
+        let from = Fixture::new();
+        let outside = Fixture::new();
+        outside.write("secret.txt", b"not inside the repository");
+        std::os::unix::fs::symlink(outside.0.join("secret.txt"), from.0.join("link.txt")).unwrap();
+        assert!(from.repo().local_file_text("link.txt").is_err());
     }
 
     #[test]

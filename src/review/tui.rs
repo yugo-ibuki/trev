@@ -96,6 +96,7 @@ enum CodeView {
     FullDiff,
     Source,
     HeadSource,
+    LocalIgnored,
 }
 
 struct Picker {
@@ -230,8 +231,14 @@ impl Source {
         self.cursor.position = Some(cursor::Position { row, byte });
     }
 
+    fn is_ignored_local(&self) -> bool {
+        self.from_browser && self.commit.is_empty()
+    }
+
     fn code_view(&self) -> CodeView {
-        if self.from_diff {
+        if self.is_ignored_local() {
+            CodeView::LocalIgnored
+        } else if self.from_diff {
             CodeView::HeadSource
         } else {
             CodeView::Source
@@ -1046,15 +1053,15 @@ impl App {
                             return false;
                         }
                     }
-                    KeyCode::Char('s') => {
+                    KeyCode::Char('s') if !source.is_ignored_local() => {
                         self.open_source_symbol_picker(source);
                         return false;
                     }
-                    KeyCode::Char('d') => {
+                    KeyCode::Char('d') if !source.is_ignored_local() => {
                         self.open_source_symbols(source, SymbolMode::Definitions);
                         return false;
                     }
-                    KeyCode::Char('R') => {
+                    KeyCode::Char('R') if !source.is_ignored_local() => {
                         self.open_source_symbols(source, SymbolMode::Usages);
                         return false;
                     }
@@ -1443,6 +1450,8 @@ impl App {
                             } else {
                                 format!("検索「{}」 {current}/{total}件   n:次  N:前", clean(&self.query))
                             }
+                        } else if self.focus == Focus::Files && self.browser_selected_ignored_file() {
+                            "Git の無視ファイル（赤字）: Enter でローカルの内容を開く".into()
                         } else if matches!(self.overlay, Overlay::SymbolPicker(_)) {
                             "j/k・↑↓ 行 / h/l・←→ 名前 / Enter 定義 / R 使用箇所 / Esc 戻る".into()
                         } else {
@@ -2127,10 +2136,11 @@ impl App {
                 format!(" 検索語: {}{position}", clean(search.query()))
             })
             .unwrap_or_default();
+        let symbols_hint = if source.is_ignored_local() { "" } else { " s:名前を選ぶ d:定義 R:使用箇所" };
         let block = code_panel(
             source.code_view(),
             &format!(
-                "{}{query}{} s:名前を選ぶ d:定義 R:使用箇所 j/k ↑↓:移動 Esc:{}",
+                "{}{query}{}{symbols_hint} j/k ↑↓:移動 Esc:{}",
                 source.path,
                 if self.focus == Focus::Diff {
                     " [操作中]"
@@ -2325,6 +2335,7 @@ fn code_panel(view: CodeView, title: &str, focused: bool) -> Block<'static> {
         CodeView::FullDiff => ("[全体＋差分]", Color::LightYellow),
         CodeView::Source => ("[ファイル全体]", Color::LightGreen),
         CodeView::HeadSource => ("[ソースのみ]", Color::LightGreen),
+        CodeView::LocalIgnored => ("[Git無視・ローカル]", Color::LightRed),
     };
     bordered_panel(focused).title(Line::from(vec![
         Span::styled(

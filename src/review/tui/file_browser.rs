@@ -16,7 +16,10 @@ pub(super) struct FileBrowser {
     collapsed: HashSet<String>,
     selected: usize,
     paths_job: Option<Job<Vec<String>>>,
-    source_job: Option<(String, Job<String>)>,
+    ignored_job: Option<Job<Vec<String>>>,
+    ignored: HashSet<String>,
+    ignored_dirs: HashSet<String>,
+    source_job: Option<(String, bool, Job<String>)>,
     requested_source: Option<(String, u32)>,
     tab_position: Option<file_tabs::TabPosition>,
     pending_reveal: Option<(String, Option<u32>)>,
@@ -38,6 +41,53 @@ impl FileBrowser {
             .position(|row| matches!(row, TreeRow::File { index: i, .. } if *i == index))
         {
             self.selected = row;
+        }
+    }
+
+    fn install_ignored(&mut self, paths: Vec<String>) {
+        let selected = self.rows.get(self.selected).map(|row| match row {
+            TreeRow::Dir { key, .. } => (true, key.clone()),
+            TreeRow::File { index, .. } => (false, self.paths[*index].clone()),
+        });
+        let previous_folders = self.tree.folders();
+        self.paths.retain(|path| !self.ignored.contains(path));
+        let tracked: HashSet<&str> = self.paths.iter().map(String::as_str).collect();
+        let parents = |path: &str| {
+            path.match_indices('/')
+                .map(|(end, _)| path[..end].to_owned())
+                .collect::<Vec<_>>()
+        };
+        let tracked_dirs: HashSet<_> = tracked.iter().flat_map(|path| parents(path)).collect();
+        self.ignored = paths
+            .into_iter()
+            .filter(|path| !tracked.contains(path.as_str()))
+            .collect();
+        self.ignored_dirs = self
+            .ignored
+            .iter()
+            .flat_map(|path| parents(path))
+            .filter(|dir| !tracked_dirs.contains(dir))
+            .collect();
+        self.paths.extend(self.ignored.iter().cloned());
+        self.paths.sort_unstable();
+        self.tree = FileTree::new(self.paths.iter().map(String::as_str).enumerate());
+        self.collapsed
+            .extend(self.tree.folders().difference(&previous_folders).cloned());
+        self.rebuild_rows();
+        let restored = selected.and_then(|(is_dir, path)| {
+            self.rows.iter().position(|row| match row {
+                TreeRow::Dir { key, .. } => is_dir && *key == path,
+                TreeRow::File { index, .. } => !is_dir && self.paths[*index] == path,
+            })
+        });
+        self.selected =
+            restored.unwrap_or_else(|| self.selected.min(self.rows.len().saturating_sub(1)));
+    }
+
+    fn is_ignored_row(&self, row: &TreeRow) -> bool {
+        match row {
+            TreeRow::Dir { key, .. } => self.ignored_dirs.contains(key),
+            TreeRow::File { index, .. } => self.ignored.contains(&self.paths[*index]),
         }
     }
 
@@ -144,6 +194,7 @@ impl App {
         browser.editing = false;
         if browser.active {
             self.ensure_browser_paths();
+            self.start_ignored_paths();
         }
         if self.browser_source() {
             self.overlay = Overlay::None;
@@ -186,6 +237,22 @@ impl App {
         }
     }
 
+    fn start_ignored_paths(&mut self) {
+        if self.file_browser.ignored_job.is_some() {
+            return;
+        }
+        let repository = self.repository_copy();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(
+                repository
+                    .ignored_paths()
+                    .map_err(|error| format!("{error:#}")),
+            );
+        });
+        self.file_browser.ignored_job = Some(rx);
+    }
+
     pub(super) fn request_browser_reveal(&mut self, commit: &str, path: &str, line: u32) -> bool {
         self.ensure_browser_paths();
         let line =
@@ -193,7 +260,7 @@ impl App {
         if self.file_browser.paths_job.is_some() {
             self.file_browser.pending_reveal = Some((path.to_owned(), line));
             false
-        } else if self.reveal_in_browser(path, line) {
+        } else if self.reveal_in_browser(path, line, false) {
             self.pin_browser_file();
             true
         } else {
@@ -209,12 +276,17 @@ impl App {
         self.file_browser.pending_reveal = None;
     }
 
-    fn reveal_in_browser(&mut self, path: &str, line: Option<u32>) -> bool {
-        let browser = &mut self.file_browser;
-        let Some(index) = browser.paths.iter().position(|candidate| candidate == path) else {
+    fn reveal_in_browser(&mut self, path: &str, line: Option<u32>, allow_ignored: bool) -> bool {
+        let browser = &self.file_browser;
+        let ignored = browser.ignored.contains(path);
+        let index = browser.paths.iter().position(|candidate| candidate == path);
+        let Some(index) = index.filter(|_| allow_ignored || !ignored) else {
             self.error = Some(format!("比較先の全ファイルにありません: {}", clean(path)));
             return false;
         };
+        if !browser.active {
+            self.start_ignored_paths();
+        }
         self.clear_browser_filter_if_hidden(path);
         let browser = &mut self.file_browser;
         browser.active = true;
@@ -224,7 +296,10 @@ impl App {
         self.focus = Focus::Diff;
         self.file_browser.requested_source = None;
         self.file_browser.tab_position = None;
-        if line.is_some() && self.open_all_files_diff(path, line) {
+        if ignored {
+            self.file_browser.requested_source = Some((path.to_owned(), 1));
+            self.start_browser_source();
+        } else if line.is_some() && self.open_all_files_diff(path, line) {
             self.cursor = cursor::CodeCursor::at_row(self.diff_offset);
         } else if !self.open_all_files_diff(path, None) {
             self.file_browser.requested_source = Some((path.to_owned(), line.unwrap_or(1)));
@@ -278,7 +353,7 @@ impl App {
         path: &str,
         position: file_tabs::TabPosition,
     ) -> bool {
-        if self.reveal_in_browser(path, None) {
+        if self.reveal_in_browser(path, None, true) {
             self.file_browser.tab_position = Some(position);
             true
         } else {
@@ -328,12 +403,30 @@ impl App {
             if let Some((path, line)) = browser.pending_reveal.take() {
                 if let Some(error) = &browser.error {
                     self.error = Some(error.clone());
-                } else if self.reveal_in_browser(&path, line) {
+                } else if self.reveal_in_browser(&path, line, false) {
                     self.pin_browser_file();
                 }
             } else if browser.active {
                 self.reveal_current_in_browser();
                 self.preview_browser_selection();
+            }
+        }
+        if self.file_browser.paths_job.is_none() {
+            let browser = &mut self.file_browser;
+            if let Some(result) = browser.ignored_job.as_ref().and_then(job_result) {
+                browser.ignored_job = None;
+                match result {
+                    Ok(paths) => {
+                        browser.install_ignored(paths);
+                        changed = true;
+                    }
+                    Err(error) if browser.active => {
+                        self.error =
+                            Some(format!("Git の無視ファイル一覧を表示できません: {error}"));
+                        changed = true;
+                    }
+                    Err(_) => {}
+                }
             }
         }
         if self.file_browser.active
@@ -343,9 +436,9 @@ impl App {
             if let Some(result) = browser
                 .source_job
                 .as_ref()
-                .and_then(|(_, job)| job_result(job))
+                .and_then(|(_, _, job)| job_result(job))
             {
-                let (path, _) = browser.source_job.take().unwrap();
+                let (path, ignored, _) = browser.source_job.take().unwrap();
                 if browser
                     .requested_source
                     .as_ref()
@@ -354,8 +447,12 @@ impl App {
                     let (_, line) = browser.requested_source.take().unwrap();
                     match result {
                         Ok(text) => {
-                            let mut source =
-                                Source::new(self.comparison.head_commit.clone(), path, line, text);
+                            let commit = if ignored {
+                                String::new()
+                            } else {
+                                self.comparison.head_commit.clone()
+                            };
+                            let mut source = Source::new(commit, path, line, text);
                             source.from_browser = true;
                             if let Some(position) = browser.tab_position.take() {
                                 position.restore_source(&mut source);
@@ -446,7 +543,7 @@ impl App {
             }
             TreeRow::File { .. } => self.focus = focus,
         }
-        self.preview_browser_selection();
+        self.show_browser_selection(focus == Focus::Diff);
     }
 
     fn reveal_current_in_browser(&mut self) {
@@ -465,6 +562,10 @@ impl App {
     }
 
     fn preview_browser_selection(&mut self) {
+        self.show_browser_selection(false);
+    }
+
+    fn show_browser_selection(&mut self, open_ignored: bool) {
         let browser = &mut self.file_browser;
         browser.requested_source = None;
         browser.tab_position = None;
@@ -477,6 +578,16 @@ impl App {
             return;
         }
         if !matches!(self.overlay, Overlay::None) && !self.browser_source() {
+            return;
+        }
+        if self.file_browser.ignored.contains(&path) {
+            if open_ignored {
+                self.file_browser.requested_source = Some((path, 1));
+                self.start_browser_source();
+            } else if matches!(&self.overlay, Overlay::Source(source) if source.is_ignored_local())
+            {
+                self.overlay = Overlay::None;
+            }
             return;
         }
         if matches!(self.overlay, Overlay::None)
@@ -505,15 +616,17 @@ impl App {
         let repository = self.repository_copy();
         let head = self.comparison.head_commit.clone();
         let worker_path = path.clone();
+        let ignored = self.file_browser.ignored.contains(&path);
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(
-                repository
-                    .file_text(&head, &worker_path)
-                    .map_err(|e| format!("{e:#}")),
-            );
+            let result = if ignored {
+                repository.local_file_text(&worker_path)
+            } else {
+                repository.file_text(&head, &worker_path)
+            };
+            let _ = tx.send(result.map_err(|e| format!("{e:#}")));
         });
-        self.file_browser.source_job = Some((path, rx));
+        self.file_browser.source_job = Some((path, ignored, rx));
     }
 
     pub(super) fn draw_file_browser(&self, frame: &mut Frame, area: Rect) {
@@ -585,6 +698,11 @@ impl App {
                         (*depth, Span::styled(text, style))
                     }
                 };
+                let label = if browser.is_ignored_row(row) {
+                    label.style(Style::default().fg(Color::Red))
+                } else {
+                    label
+                };
                 let indent = depth
                     .saturating_mul(2)
                     .min(usize::from(inner.width.saturating_sub(10)));
@@ -600,11 +718,29 @@ impl App {
             }
         }
         let mut state = ListState::default().with_selected(Some(browser.selected - start));
+        let selection = if browser
+            .rows
+            .get(browser.selected)
+            .is_some_and(|row| browser.is_ignored_row(row))
+        {
+            Style::default()
+                .fg(Color::Rgb(255, 132, 140))
+                .bg(Color::Rgb(69, 30, 37))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            selected_style()
+        };
         frame.render_stateful_widget(
-            List::new(items).highlight_style(selected_style()),
+            List::new(items).highlight_style(selection),
             inner,
             &mut state,
         );
+    }
+
+    pub(super) fn browser_selected_ignored_file(&self) -> bool {
+        let browser = &self.file_browser;
+        matches!(browser.rows.get(browser.selected), Some(TreeRow::File { index, .. })
+            if browser.active && browser.ignored.contains(&browser.paths[*index]))
     }
 
     pub(super) fn browser_loading_source(&self) -> bool {
@@ -739,7 +875,7 @@ mod tests {
         assert!(app.poll_file_browser());
         assert!(app.request_browser_reveal("headcommit", "src/plain.txt", 2));
         let (tx, rx) = mpsc::channel();
-        app.file_browser.source_job = Some(("src/plain.txt".into(), rx));
+        app.file_browser.source_job = Some(("src/plain.txt".into(), false, rx));
         tx.send(Ok("first\nsecond\nthird".into())).unwrap();
         assert!(app.poll_file_browser());
         assert!(matches!(&app.overlay, Overlay::Source(s) if s.from_browser
@@ -761,7 +897,7 @@ mod tests {
         assert!(app.request_browser_reveal("headcommit", "plain.txt", 1)); // tab 1
         let finish_source = |app: &mut App| {
             let (tx, rx) = mpsc::channel();
-            app.file_browser.source_job = Some(("plain.txt".into(), rx));
+            app.file_browser.source_job = Some(("plain.txt".into(), false, rx));
             tx.send(Ok("first\nsecond\nthird".into())).unwrap();
             assert!(app.poll_file_browser());
         };
@@ -802,6 +938,46 @@ mod tests {
     }
 
     #[test]
+    fn ignored_paths_use_red_and_open_local_text_only_on_enter() {
+        let (_fixture, mut app) = app();
+        app.repository.root = app.repository.root.canonicalize().unwrap();
+        std::fs::write(app.repository.root.join(".env"), "LOCAL_ONLY=sample\n").unwrap();
+        app.file_browser.active = true;
+        app.file_browser.paths = vec!["a.rs".into()];
+        app.file_browser
+            .install_ignored(vec![".env".into(), "cache/entry".into(), "a.rs".into()]);
+        assert!(!app.file_browser.ignored.contains("a.rs"));
+        assert!(app.file_browser.ignored_dirs.contains("cache"));
+        assert!(app.file_browser.collapsed.contains("cache"));
+        app.focus = Focus::Files;
+        press(&mut app, KeyCode::End);
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert!(buffer
+            .content
+            .iter()
+            .any(|cell| cell.symbol() == "." && cell.fg == Color::Red));
+
+        press(&mut app, KeyCode::Up);
+        assert!(app.browser_selected_ignored_file());
+        assert!(!app.browser_loading_source());
+        assert!(matches!(app.overlay, Overlay::None));
+        press(&mut app, KeyCode::Enter);
+        let (path, ignored, job) = app.file_browser.source_job.take().unwrap();
+        assert!(ignored);
+        let loaded = job.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(loaded)).unwrap();
+        app.file_browser.source_job = Some((path, ignored, rx));
+        assert!(app.poll_file_browser());
+        assert!(
+            matches!(&app.overlay, Overlay::Source(source) if source.is_ignored_local()
+            && source.lines == ["LOCAL_ONLY=sample"])
+        );
+    }
+
+    #[test]
     fn opening_files_keeps_the_tree_available_alongside_diff_or_source() {
         let (_fixture, mut app) = app();
         app.toggle_file_browser();
@@ -822,7 +998,7 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert!(app.focus == Focus::Diff);
         let (tx, rx) = mpsc::channel();
-        app.file_browser.source_job = Some(("plain.txt".into(), rx));
+        app.file_browser.source_job = Some(("plain.txt".into(), false, rx));
         tx.send(Ok("unchanged file".into())).unwrap();
         assert!(app.poll_file_browser());
         assert!(

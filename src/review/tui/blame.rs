@@ -197,7 +197,7 @@ impl App {
                     }
                 }
             }
-            Overlay::Source(source) => {
+            Overlay::Source(source) if !source.is_ignored_local() => {
                 let row = source.cursor.position?.row;
                 source.lines.get(row)?;
                 (

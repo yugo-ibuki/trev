@@ -311,7 +311,7 @@ impl App {
                 let text = clean(&line.text);
                 (commit.to_owned(), path.to_owned(), text, number)
             }
-            Overlay::Source(source) => {
+            Overlay::Source(source) if !source.is_ignored_local() => {
                 let Some(text) = source.lines.get(row) else {
                     return false;
                 };
