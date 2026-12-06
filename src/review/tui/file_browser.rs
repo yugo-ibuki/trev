@@ -1,5 +1,8 @@
 //! Non-modal tree of the files in the comparison's head commit.
-use super::{file_tree::FileTree, *};
+use super::{
+    file_tree::{horizontal_action, FileTree, HorizontalAction},
+    *,
+};
 use crate::review::all_files;
 
 #[derive(Default)]
@@ -480,24 +483,23 @@ impl App {
                     self.pin_browser_file();
                 }
             }
-            KeyCode::Left | KeyCode::Right => match browser.rows.get(previous) {
-                Some(TreeRow::Dir { key: path, .. }) => {
-                    if key == KeyCode::Right {
-                        browser.collapsed.remove(path);
-                    } else {
-                        browser.collapsed.insert(path.clone());
+            KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') => {
+                let right = matches!(key, KeyCode::Right | KeyCode::Char('l'));
+                match horizontal_action(&browser.rows, previous, &browser.collapsed, right) {
+                    Some(HorizontalAction::Select(row)) => browser.selected = row,
+                    Some(HorizontalAction::SetCollapsed(collapsed)) => {
+                        if let Some(TreeRow::Dir { key, .. }) = browser.rows.get(previous) {
+                            if collapsed {
+                                browser.collapsed.insert(key.clone());
+                            } else {
+                                browser.collapsed.remove(key);
+                            }
+                            browser.rebuild_rows();
+                        }
                     }
-                    browser.rebuild_rows();
+                    None => {}
                 }
-                Some(TreeRow::File { depth, .. }) if key == KeyCode::Left && *depth > 0 => {
-                    if let Some(parent) = browser.rows[..previous].iter().rposition(
-                        |row| matches!(row, TreeRow::Dir { depth: d, .. } if d + 1 == *depth),
-                    ) {
-                        browser.selected = parent;
-                    }
-                }
-                _ => {}
-            },
+            }
             KeyCode::Down | KeyCode::Char('j') => browser.selected = shifted(previous, 1, count),
             KeyCode::Up | KeyCode::Char('k') => browser.selected = shifted(previous, -1, count),
             KeyCode::Home => browser.selected = 0,
@@ -975,6 +977,31 @@ mod tests {
             matches!(&app.overlay, Overlay::Source(source) if source.is_ignored_local()
             && source.lines == ["LOCAL_ONLY=sample"])
         );
+    }
+
+    #[test]
+    fn hl_navigates_the_full_file_tree_and_previews_without_opening_a_tab() {
+        let (_fixture, mut app) = app();
+        app.focus = Focus::Files;
+        app.comparison.files[1].new_path = "src/b.rs".into();
+        let browser = &mut app.file_browser;
+        browser.active = true;
+        browser.paths = vec!["a.rs".into(), "src/b.rs".into()];
+        browser.tree = FileTree::new(browser.paths.iter().map(String::as_str).enumerate());
+        browser.collapsed = browser.tree.folders();
+        browser.rebuild_rows();
+        press(&mut app, KeyCode::Char('l'));
+        assert!(!app.file_browser.collapsed.contains("src"));
+        assert_eq!(app.current(), Some(0));
+        press(&mut app, KeyCode::Char('l'));
+        assert_eq!(app.current(), Some(1));
+        assert_eq!(app.file_browser.selected, 1);
+        assert!(app.focus == Focus::Files);
+        assert!(!app.has_file_tabs());
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(app.file_browser.selected, 0);
+        press(&mut app, KeyCode::Char('h'));
+        assert!(app.file_browser.collapsed.contains("src"));
     }
 
     #[test]

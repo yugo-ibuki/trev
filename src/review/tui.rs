@@ -1239,8 +1239,16 @@ impl App {
                 }
             }
             KeyCode::Char('s') if self.focus == Focus::Diff => self.open_diff_symbol_picker(),
-            KeyCode::Left if self.focus == Focus::Files => self.tree_control(Some(false)),
-            KeyCode::Right if self.focus == Focus::Files => self.tree_control(Some(true)),
+            KeyCode::Left | KeyCode::Char('h')
+                if self.focus == Focus::Files && key.modifiers == KeyModifiers::NONE =>
+            {
+                self.tree_control(Some(false));
+            }
+            KeyCode::Right | KeyCode::Char('l')
+                if self.focus == Focus::Files && key.modifiers == KeyModifiers::NONE =>
+            {
+                self.tree_control(Some(true));
+            }
             KeyCode::Down | KeyCode::Char('j') => {
                 self.diff_offset = shifted(self.diff_offset, 1, self.diff_length())
             }
@@ -1458,11 +1466,11 @@ impl App {
                             format!(
                                 "{}   検索={} 横位置={}",
                                 if self.file_browser.active && self.focus == Focus::Files {
-                                    "j/k:移動 Enter:開閉/操作 p:パス絞り込み f:差分のみ"
+                                    "j/k:移動 h/l:階層 Enter:開閉/操作 p:パス絞り込み f:差分のみ"
                                 } else if matches!(self.overlay, Overlay::Source(_)) {
                                     "h/j/k/l w/b/e:移動 v/V:選択 iw:単語 y/⌘C:コピー"
                                 } else if self.focus == Focus::Files {
-                                    "j/k:次/前のファイル p:パス絞り込み ?:ヘルプ"
+                                    "j/k:次/前のファイル h/l:階層 p:パス絞り込み ?:ヘルプ"
                                 } else {
                                     "h/j/k/l w/b/e:移動 v/V:選択 iw:単語 y/⌘C:コピー ?:ヘルプ"
                                 },

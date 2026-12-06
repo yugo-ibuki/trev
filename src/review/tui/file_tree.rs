@@ -17,6 +17,46 @@ pub(super) enum Row {
     },
 }
 
+impl Row {
+    fn depth(&self) -> usize {
+        match self {
+            Self::Dir { depth, .. } | Self::File { depth, .. } => *depth,
+        }
+    }
+}
+
+pub(super) enum HorizontalAction {
+    Select(usize),
+    SetCollapsed(bool),
+}
+
+pub(super) fn horizontal_action(
+    rows: &[Row],
+    index: usize,
+    collapsed: &HashSet<String>,
+    right: bool,
+) -> Option<HorizontalAction> {
+    let row = rows.get(index)?;
+    if let Row::Dir { key, .. } = row {
+        match (right, collapsed.contains(key)) {
+            (true, true) => return Some(HorizontalAction::SetCollapsed(false)),
+            (false, false) => return Some(HorizontalAction::SetCollapsed(true)),
+            (true, false) => {
+                return rows.get(index + 1)
+                    .filter(|child| child.depth() > row.depth())
+                    .map(|_| HorizontalAction::Select(index + 1));
+            }
+            (false, true) => {}
+        }
+    }
+    if right || row.depth() == 0 {
+        return None;
+    }
+    rows[..index].iter().rposition(|candidate| matches!(candidate, Row::Dir { .. })
+        && candidate.depth() + 1 == row.depth())
+        .map(HorizontalAction::Select)
+}
+
 #[derive(Default)]
 struct Dir {
     dirs: BTreeMap<String, Dir>,
@@ -195,18 +235,26 @@ impl App {
         let Some(pos) = self.tree_selected(&rows) else {
             return;
         };
-        match &rows[pos] {
-            Row::Dir { key, .. } => {
-                let open = expand.unwrap_or_else(|| self.collapsed.contains(key));
-                if open { self.collapsed.remove(key); } else { self.collapsed.insert(key.clone()); }
-                self.folder = Some(key.clone());
-            }
-            Row::File { depth, .. } if expand == Some(false) && *depth > 0 => {
-                if let Some(row) = rows[..pos].iter().rev().find(|row| matches!(row, Row::Dir { depth: dir_depth, .. } if dir_depth + 1 == *depth)) {
-                    self.select_tree_row(row);
+        let action = match expand {
+            Some(right) => horizontal_action(&rows, pos, &self.collapsed, right),
+            None => match &rows[pos] {
+                Row::Dir { key, .. } => Some(HorizontalAction::SetCollapsed(!self.collapsed.contains(key))),
+                Row::File { .. } => None,
+            },
+        };
+        match action {
+            Some(HorizontalAction::Select(index)) => self.select_tree_row(&rows[index]),
+            Some(HorizontalAction::SetCollapsed(collapsed)) => {
+                if let Row::Dir { key, .. } = &rows[pos] {
+                    if collapsed {
+                        self.collapsed.insert(key.clone());
+                    } else {
+                        self.collapsed.remove(key);
+                    }
+                    self.folder = Some(key.clone());
                 }
             }
-            _ => {}
+            None => {}
         }
     }
 
@@ -311,6 +359,32 @@ mod tests {
         assert!(app.collapsed.contains("src"));
         press(&mut app, KeyCode::Right);
         assert!(!app.collapsed.contains("src"));
+    }
+
+    #[test]
+    fn hl_opens_and_traverses_the_changed_file_tree_without_creating_tabs() {
+        let (_fixture, mut app) = nested_app();
+        app.focus = Focus::Files;
+        app.select_page_file(2);
+        app.collapsed.extend(["src".into(), "src/nested".into()]);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.folder.as_deref(), Some("src"));
+        press(&mut app, KeyCode::Char('l'));
+        assert!(!app.collapsed.contains("src"));
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.folder.as_deref(), Some("src/nested"));
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(app.folder.as_deref(), Some("src"));
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Char('l'));
+        }
+        assert_eq!(app.current(), Some(0));
+        assert!(app.folder.is_none());
+        assert!(!app.has_file_tabs());
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(app.folder.as_deref(), Some("src/nested"));
+        press(&mut app, KeyCode::Left);
+        assert!(app.collapsed.contains("src/nested"));
     }
 
     #[test]
