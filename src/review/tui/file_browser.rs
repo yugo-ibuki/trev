@@ -18,6 +18,7 @@ pub(super) struct FileBrowser {
     paths_job: Option<Job<Vec<String>>>,
     source_job: Option<(String, Job<String>)>,
     requested_source: Option<(String, u32)>,
+    tab_position: Option<file_tabs::TabPosition>,
     pending_reveal: Option<(String, Option<u32>)>,
     error: Option<String>,
 }
@@ -192,8 +193,11 @@ impl App {
         if self.file_browser.paths_job.is_some() {
             self.file_browser.pending_reveal = Some((path.to_owned(), line));
             false
+        } else if self.reveal_in_browser(path, line) {
+            self.pin_browser_file();
+            true
         } else {
-            self.reveal_in_browser(path, line)
+            false
         }
     }
 
@@ -211,6 +215,26 @@ impl App {
             self.error = Some(format!("比較先の全ファイルにありません: {}", clean(path)));
             return false;
         };
+        self.clear_browser_filter_if_hidden(path);
+        let browser = &mut self.file_browser;
+        browser.active = true;
+        browser.editing = false;
+        browser.select_path(index);
+        self.overlay = Overlay::None;
+        self.focus = Focus::Diff;
+        self.file_browser.requested_source = None;
+        self.file_browser.tab_position = None;
+        if line.is_some() && self.open_all_files_diff(path, line) {
+            self.cursor = cursor::CodeCursor::at_row(self.diff_offset);
+        } else if !self.open_all_files_diff(path, None) {
+            self.file_browser.requested_source = Some((path.to_owned(), line.unwrap_or(1)));
+            self.start_browser_source();
+        }
+        true
+    }
+
+    fn clear_browser_filter_if_hidden(&mut self, path: &str) {
+        let browser = &mut self.file_browser;
         if !browser.query.is_empty()
             && !clean(path)
                 .to_lowercase()
@@ -221,19 +245,58 @@ impl App {
             std::mem::swap(&mut self.collapsed, &mut browser.diff_collapsed);
             browser.rebuild_rows();
         }
-        browser.active = true;
-        browser.editing = false;
-        browser.select_path(index);
-        self.overlay = Overlay::None;
-        self.focus = Focus::Diff;
+    }
+
+    pub(super) fn reveal_diff_tab(&mut self, index: usize) {
         self.file_browser.requested_source = None;
-        if line.is_some() && self.open_all_files_diff(path, line) {
-            self.cursor = cursor::CodeCursor::at_row(self.diff_offset);
-        } else if !self.open_all_files_diff(path, None) {
-            self.file_browser.requested_source = Some((path.to_owned(), line.unwrap_or(1)));
-            self.start_browser_source();
+        self.file_browser.tab_position = None;
+        let file = &self.comparison.files[index];
+        if file.status == 'D' {
+            self.file_browser.active = false;
         }
-        true
+        // A tab stays reachable even when a filter in the file list would hide it.
+        let path = file.path().to_owned();
+        self.clear_browser_filter_if_hidden(&path);
+        if !self.file_browser.active
+            && self
+                .viewed
+                .is_viewed(&self.comparison, &self.comparison.files[index])
+        {
+            self.only_unviewed = false;
+        }
+        if let Some(selected) = self.visible().iter().position(|&file| file == index) {
+            self.selected = selected;
+            self.reveal_file(index);
+            if self.file_browser.active {
+                self.reveal_current_in_browser();
+            }
+        }
+    }
+
+    pub(super) fn open_browser_source_tab(
+        &mut self,
+        path: &str,
+        position: file_tabs::TabPosition,
+    ) -> bool {
+        if self.reveal_in_browser(path, None) {
+            self.file_browser.tab_position = Some(position);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pin_browser_file(&mut self) {
+        let target = if let Some((path, _)) = &self.file_browser.requested_source {
+            Some(file_tabs::Target::Source(path.clone()))
+        } else if let Overlay::Source(source) = &self.overlay {
+            Some(file_tabs::Target::Source(source.path.clone()))
+        } else {
+            self.current().map(file_tabs::Target::Diff)
+        };
+        if let Some(target) = target {
+            self.pin_file_tab(target);
+        }
     }
 
     pub(super) fn refresh_file_browser(&mut self) {
@@ -265,8 +328,8 @@ impl App {
             if let Some((path, line)) = browser.pending_reveal.take() {
                 if let Some(error) = &browser.error {
                     self.error = Some(error.clone());
-                } else {
-                    self.reveal_in_browser(&path, line);
+                } else if self.reveal_in_browser(&path, line) {
+                    self.pin_browser_file();
                 }
             } else if browser.active {
                 self.reveal_current_in_browser();
@@ -294,6 +357,9 @@ impl App {
                             let mut source =
                                 Source::new(self.comparison.head_commit.clone(), path, line, text);
                             source.from_browser = true;
+                            if let Some(position) = browser.tab_position.take() {
+                                position.restore_source(&mut source);
+                            }
                             self.overlay = Overlay::Source(source);
                         }
                         Err(error) => self.error = Some(format!("ソースを開けません: {error}")),
@@ -311,7 +377,12 @@ impl App {
         let count = browser.rows.len();
         let previous = browser.selected;
         match key {
-            KeyCode::Enter => self.open_browser_row(previous, Focus::Diff),
+            KeyCode::Enter => {
+                self.open_browser_row(previous, Focus::Diff);
+                if self.focus == Focus::Diff {
+                    self.pin_browser_file();
+                }
+            }
             KeyCode::Left | KeyCode::Right => match browser.rows.get(previous) {
                 Some(TreeRow::Dir { key: path, .. }) => {
                     if key == KeyCode::Right {
@@ -396,6 +467,7 @@ impl App {
     fn preview_browser_selection(&mut self) {
         let browser = &mut self.file_browser;
         browser.requested_source = None;
+        browser.tab_position = None;
         let Some(TreeRow::File { index, .. }) = browser.rows.get(browser.selected) else {
             return;
         };
@@ -673,6 +745,46 @@ mod tests {
         assert!(matches!(&app.overlay, Overlay::Source(s) if s.from_browser
             && s.symbols.is_none() && s.path == "src/plain.txt" && s.matched == 1));
         assert!(app.focus == Focus::Diff);
+    }
+
+    #[test]
+    fn an_unchanged_source_tab_reopens_and_restores_its_scroll() {
+        let (_fixture, mut app) = app();
+        app.focus = Focus::Files;
+        press(&mut app, KeyCode::Enter); // a.rs, tab 0
+        let (tx, rx) = mpsc::channel();
+        app.file_browser.head = Some("headcommit".into());
+        app.file_browser.paths_job = Some(rx);
+        tx.send(Ok(vec!["a.rs".into(), "plain.txt".into()]))
+            .unwrap();
+        assert!(app.poll_file_browser());
+        assert!(app.request_browser_reveal("headcommit", "plain.txt", 1)); // tab 1
+        let finish_source = |app: &mut App| {
+            let (tx, rx) = mpsc::channel();
+            app.file_browser.source_job = Some(("plain.txt".into(), rx));
+            tx.send(Ok("first\nsecond\nthird".into())).unwrap();
+            assert!(app.poll_file_browser());
+        };
+        finish_source(&mut app);
+        let Overlay::Source(source) = &mut app.overlay else {
+            panic!("source tab should be open")
+        };
+        source.offset = 1;
+        source.cursor.position = Some(cursor::Position { row: 1, byte: 0 });
+        app.open_file_tab(0);
+        assert!(matches!(app.overlay, Overlay::None));
+        app.open_file_tab(1);
+        finish_source(&mut app);
+        assert!(
+            matches!(&app.overlay, Overlay::Source(s) if s.from_browser && s.offset == 1 && s.path == "plain.txt")
+        );
+        press(&mut app, KeyCode::Char(':'));
+        for c in "tabc".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.overlay, Overlay::None));
+        assert_eq!(app.current(), Some(0));
     }
 
     #[test]

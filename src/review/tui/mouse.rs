@@ -216,6 +216,7 @@ impl App {
             mouse.kind,
             MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
         ) {
+            self.remember_file_tab();
             self.cancel_browser_reveal();
         }
         match mouse.kind {

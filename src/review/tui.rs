@@ -107,6 +107,7 @@ struct Picker {
 
 mod all_files;
 mod file_browser;
+mod file_tabs;
 mod file_tree;
 use file_tree::Row as TreeRow;
 mod blame;
@@ -197,7 +198,7 @@ enum Overlay {
     Help(u16),
     Search(String),
     /// Vim と同じ `:` のコマンド入力（`:q` で終了）
-    Command(String),
+    Command(String, Option<Box<Source>>),
     Branches(Picker),
     References { tab: usize, selected: usize },
     Source(Source),
@@ -225,6 +226,7 @@ struct App {
     comparison: Comparison,
     viewed: ViewedStore,
     file_browser: file_browser::FileBrowser,
+    file_tabs: file_tabs::FileTabs,
     all_files_memory: all_files::AllFilesMemory,
     diff_query_caret: SearchCaret,
     selected: usize,
@@ -289,6 +291,7 @@ pub(super) fn run(
         comparison,
         viewed,
         file_browser: Default::default(),
+        file_tabs: Default::default(),
         all_files_memory: Default::default(),
         diff_query_caret: Default::default(),
         selected: 0,
@@ -548,6 +551,7 @@ impl App {
 
     fn apply_comparison(&mut self, comparison: Comparison) {
         self.comparison = comparison;
+        self.file_tabs = Default::default();
         self.colors.clear();
         self.select_first_tree_file();
         self.reset_position();
@@ -676,11 +680,15 @@ impl App {
         copy: impl FnOnce(&mut Self, &mut cursor::CodeCursor),
     ) -> bool {
         self.mouse_down = None;
+        self.remember_file_tab();
         self.cancel_browser_reveal();
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return true;
         }
         self.error = None;
+        if !self.file_browser.editing && self.file_tab_key(key) {
+            return false;
+        }
         if key.code != KeyCode::Esc {
             self.esc_armed = false;
         } else if self.focus == Focus::Diff && matches!(self.overlay, Overlay::None) {
@@ -831,10 +839,17 @@ impl App {
                 }
                 self.overlay = Overlay::Search(input);
             }
-            Overlay::Command(mut input) => {
+            Overlay::Command(mut input, origin) => {
+                let restore = |origin: Option<Box<Source>>| origin.map_or(Overlay::None, |source| Overlay::Source(*source));
                 match key.code {
-                    KeyCode::Esc => return false,
-                    KeyCode::Backspace if input.is_empty() => return false,
+                    KeyCode::Esc => {
+                        self.overlay = restore(origin);
+                        return false;
+                    }
+                    KeyCode::Backspace if input.is_empty() => {
+                        self.overlay = restore(origin);
+                        return false;
+                    }
                     KeyCode::Backspace => {
                         input.pop();
                     }
@@ -843,7 +858,10 @@ impl App {
                         if matches!(command, "q" | "q!" | "qa" | "qa!" | "wq" | "x" | "quit") {
                             return true;
                         }
-                        if !command.is_empty() {
+                        self.overlay = restore(origin);
+                        if matches!(command, "tabclose" | "tabc") {
+                            self.close_current_file_tab();
+                        } else if !command.is_empty() {
                             self.error = Some(format!("不明なコマンドです: :{}", clean(command)));
                         }
                         return false;
@@ -851,7 +869,7 @@ impl App {
                     KeyCode::Char(c) => input.push(c),
                     _ => {}
                 }
-                self.overlay = Overlay::Command(input);
+                self.overlay = Overlay::Command(input, origin);
             }
             Overlay::Branches(mut picker) => {
                 let count = matching_refs(&self.refs, &picker.query).len();
@@ -947,6 +965,10 @@ impl App {
             }
             Overlay::Source(mut source) => {
                 match key.code {
+                    KeyCode::Char(':') if source.from_browser => {
+                        self.overlay = Overlay::Command(String::new(), Some(Box::new(source)));
+                        return false;
+                    }
                     KeyCode::Char('g')
                         if key.modifiers == KeyModifiers::CONTROL && source.symbols.is_some() =>
                     {
@@ -1052,7 +1074,7 @@ impl App {
                 self.open_all_files()
             }
             // q は w などの近くにあり誤って押しやすいので、終了には使わない。Vim と同じく :q で終了する
-            KeyCode::Char(':') => self.overlay = Overlay::Command(String::new()),
+            KeyCode::Char(':') => self.overlay = Overlay::Command(String::new(), None),
             KeyCode::Char('?') => {
                 self.help_query.clear();
                 self.help_editing = false;
@@ -1125,7 +1147,8 @@ impl App {
             KeyCode::Enter if self.focus == Focus::Files => {
                 if self.folder_focused() {
                     self.tree_control(None);
-                } else if self.current().is_some() {
+                } else if let Some(index) = self.current() {
+                    self.pin_file_tab(file_tabs::Target::Diff(index));
                     self.focus = Focus::Diff;
                 }
             }
@@ -1209,8 +1232,9 @@ impl App {
         self.code_viewport.borrow_mut().take();
         self.mouse_targets.borrow_mut().clear();
         let area = frame.area();
+        let show_tabs = self.has_file_tabs();
         let sections = Layout::vertical([
-            Constraint::Length(3),
+            Constraint::Length(3 + u16::from(show_tabs)),
             Constraint::Min(1),
             Constraint::Length(2),
         ])
@@ -1290,6 +1314,9 @@ impl App {
                 .style(Style::default().fg(Color::Cyan)),
             sections[0],
         );
+        if show_tabs && sections[0].height > 3 {
+            self.draw_file_tabs(frame, Rect::new(area.x, sections[0].y + 3, area.width, 1));
+        }
         let panes = if area.width < 72 {
             Layout::default()
                 .direction(Direction::Vertical)
@@ -1393,7 +1420,10 @@ impl App {
                     ],
                 );
             }
-            Overlay::Command(input) => {
+            Overlay::Command(input, origin) => {
+                if let Some(source) = origin {
+                    self.draw_source(frame, source, panes[1]);
+                }
                 // Vim と同じく、画面の最下行に入力欄を出す
                 let screen = frame.area();
                 let line = Rect::new(screen.x, screen.bottom().saturating_sub(1), screen.width, 1);
@@ -1404,7 +1434,7 @@ impl App {
                     ":",
                     input,
                     Some(SearchCaret::default()),
-                    "  Enter:実行（:q で終了） Esc:取り消し",
+                    "  :tabclose タブを閉じる / :q 終了 / Esc 取消",
                     Style::default(),
                 );
             }
@@ -2358,6 +2388,7 @@ mod tests {
             },
             viewed,
             file_browser: Default::default(),
+            file_tabs: Default::default(),
             all_files_memory: Default::default(),
             diff_query_caret: Default::default(),
             selected: 0,
