@@ -19,7 +19,8 @@ pub(super) struct Expanded {
     original: FileDiff,
     file: FileDiff,
     pub(super) gaps: HashMap<usize, Gap>,
-    opened_ends: Vec<(usize, (u32, u32))>, // 全開になった区間の末尾（折りたたみ前の行）
+    /// 全開になった区間の先頭と末尾（折りたたみ前の行）
+    opened: Vec<(usize, usize, (u32, u32))>,
     revealed: HashMap<(u32, u32), (usize, usize)>,
     full: bool,
     /// 閉じているブロックの先頭の行
@@ -57,7 +58,7 @@ impl Expanded {
             original: file.clone(),
             file,
             gaps: HashMap::new(),
-            opened_ends: Vec::new(),
+            opened: Vec::new(),
             revealed: HashMap::new(),
             full: false,
             folded: HashSet::new(),
@@ -110,7 +111,8 @@ impl Expanded {
             self.context(old, new, offset);
         }
         if !self.full && hidden == 0 && self.file.lines.len() > start_row {
-            self.opened_ends.push((self.file.lines.len() - 1, (old, new)));
+            let end = self.file.lines.len() - 1;
+            self.opened.push((start_row, end, (old, new)));
         }
     }
     fn context(&mut self, old: u32, new: u32, offset: usize) {
@@ -127,7 +129,7 @@ impl Expanded {
     pub(super) fn rebuild(&mut self) {
         self.file.lines.clear();
         self.gaps.clear();
-        self.opened_ends.clear();
+        self.opened.clear();
         let mut end = (1u32, 1u32);
         let mut seen = false;
         for line in self.original.lines.clone() {
@@ -555,13 +557,39 @@ impl App {
         let Some(origin) = e.unfolded_index(row) else { return };
         let hidden = e.gaps.keys().filter(|&&r| r < row).max().copied();
         let hidden_origin = hidden.and_then(|r| e.unfolded_index(r));
-        let opened = e.opened_ends.iter().rev().find(|(end, _)| *end < origin);
-        if let Some(&(_, key)) = opened.filter(|(end, _)| hidden_origin.is_none_or(|r| *end > r)) {
+        let opened = e.opened.iter().rev().find(|(_, end, _)| *end < origin);
+        if let Some(&(_, _, key)) = opened.filter(|(_, end, _)| hidden_origin.is_none_or(|r| *end > r)) {
             let e = self.expanded.as_mut().unwrap();
             e.revealed.remove(&key);
             e.rebuild();
         } else if let Some(target) = hidden {
             self.expand_gap_with_anchor(target, all, true, true);
+            return;
+        } else {
+            return;
+        }
+        self.restore_cursor_anchor(Some(anchor), true);
+    }
+
+    /// ze の逆向き。カーソルの真下の区間を、カーソル側から下へ開く。すでに全開なら閉じる。
+    pub(super) fn toggle_gap_below_cursor(&mut self, all: bool) {
+        if !matches!(self.overlay, Overlay::None) {
+            return;
+        }
+        let Some(anchor) = self.cursor_anchor() else { return };
+        let row = self.cursor.position.unwrap().row;
+        let index = self.current().unwrap();
+        let Some(e) = self.expanded_file(index) else { return };
+        let Some(origin) = e.unfolded_index(row) else { return };
+        let hidden = e.gaps.keys().filter(|&&r| r > row).min().copied();
+        let hidden_origin = hidden.and_then(|r| e.unfolded_index(r));
+        let opened = e.opened.iter().find(|(start, _, _)| *start > origin);
+        if let Some(&(_, _, key)) = opened.filter(|(start, _, _)| hidden_origin.is_none_or(|r| *start < r)) {
+            let e = self.expanded.as_mut().unwrap();
+            e.revealed.remove(&key);
+            e.rebuild();
+        } else if let Some(target) = hidden {
+            self.expand_gap_with_anchor(target, all, false, true);
             return;
         } else {
             return;
@@ -1137,6 +1165,48 @@ mod tests {
         super::super::tests::press(&mut app, KeyCode::Char('E'));
         assert_eq!(app.display_file(0).lines[0].new_line, Some(1));
     }
+    #[test]
+    fn zj_opens_the_gap_below_the_cursor_downward_and_closes_it_when_full() {
+        let (_fixture, mut app) = expanded();
+        let press = |app: &mut App, keys: &str| {
+            for key in keys.chars() {
+                super::super::tests::press(app, KeyCode::Char(key));
+            }
+        };
+        let row_of = |app: &App, number: u32| {
+            let lines = &app.display_file(0).lines;
+            lines.iter().position(|line| line.kind != LineKind::Header && line.new_line == Some(number))
+        };
+        let cursor_row = row_of(&app, 53).unwrap();
+        app.cursor.position = Some(cursor::Position { row: cursor_row, byte: 0 });
+        let gap_row = cursor_row + 1;
+        assert_eq!(app.display_file(0).lines[gap_row].kind, LineKind::Header);
+
+        press(&mut app, "zj");
+        let lines = &app.display_file(0).lines;
+        assert_eq!((lines[gap_row].old_line, lines[gap_row].new_line), (Some(53), Some(54)));
+        assert_eq!(lines[gap_row + 20].kind, LineKind::Header);
+        assert_eq!(app.cursor.position.unwrap().row, cursor_row);
+
+        press(&mut app, "zj");
+        assert_eq!(app.display_file(0).lines[gap_row + 39].new_line, Some(93));
+        press(&mut app, "zJ");
+        assert!(row_of(&app, 102).is_some());
+        assert!(app.display_file(0).lines[cursor_row + 1..].iter().take(50).all(|line| line.kind != LineKind::Header));
+
+        // 全開のときは閉じる。ze と同じく、カーソルは同じ行に残る
+        press(&mut app, "zj");
+        assert_eq!(app.display_file(0).lines[gap_row].kind, LineKind::Header);
+        assert!(row_of(&app, 54).is_none());
+        assert_eq!(app.cursor.position.unwrap().row, cursor_row);
+
+        // 最後のブロックでは、ファイル末尾までの区間を下へ開く
+        let last = row_of(&app, 104).unwrap();
+        app.cursor.position = Some(cursor::Position { row: last, byte: 0 });
+        press(&mut app, "zj");
+        assert_eq!(app.display_file(0).lines[last + 1].new_line, Some(105));
+    }
+
     #[test]
     fn gap_actions_follow_visible_labels_and_ignore_separator_and_end() {
         let (_fixture, mut app) = expanded();

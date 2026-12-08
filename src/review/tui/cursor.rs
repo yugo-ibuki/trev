@@ -616,10 +616,12 @@ impl App {
             return true;
         }
         if std::mem::take(&mut cursor.pending_z) {
-            if let KeyCode::Char(command @ ('e' | 'E' | 'a' | 'c' | 'o' | 'M' | 'R')) = key.code {
+            if let KeyCode::Char(command @ ('e' | 'E' | 'j' | 'J' | 'a' | 'c' | 'o' | 'M' | 'R')) = key.code {
                 self.put_cursor(cursor);
                 if matches!(command, 'e' | 'E') {
                     self.toggle_gap_above_cursor(command == 'E');
+                } else if matches!(command, 'j' | 'J') {
+                    self.toggle_gap_below_cursor(command == 'J');
                 } else {
                     self.fold_command(command);
                 }
