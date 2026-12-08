@@ -16,6 +16,7 @@ const CODE_EXTENSIONS: &[&str] = &[
     "rs", "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "dart", "py", "pyi", "go",
     "java", "kt", "kts", "swift", "rb", "c", "h", "cc", "cpp", "hpp", "cs", "php", "scala",
     "vue", "svelte", "sh", "bash", "zsh", "lua", "sql", "ex", "exs", "elm", "hs", "m", "mm",
+    "graphql", "graphqls", "gql",
 ];
 
 const DOCUMENT_EXTENSIONS: &[&str] = &["md", "mdx", "markdown", "rst", "adoc", "txt"];

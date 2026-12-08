@@ -33,6 +33,7 @@ fn extension(path: &str) -> Option<&'static str> {
         "py" | "pyw" | "pyi" => Some("py"),
         "go" => Some("go"),
         "json" => Some("json"),
+        "graphql" | "graphqls" | "gql" => Some("graphql"),
         "md" | "markdown" => Some("md"),
         _ => None,
     }
@@ -95,6 +96,8 @@ fn theme() -> &'static Theme {
             ("support.type.property-name.css, meta.property-name.css", 4),
             // JSON: 値の文字列と見分けられるよう、キーは別の色にする
             ("meta.mapping.key string", 8),
+            // GraphQL: フィールドや引数の型の参照も、定義と同じ型の色にする
+            ("variable.type.graphql", 4),
             // Markdown
             ("markup.heading", 5),
             ("markup.bold", 3),
@@ -363,6 +366,28 @@ mod tests {
         assert!(go_colors.contains(&("Item".into(), Some(TYPE))));
         assert!(go_colors.contains(&("Show".into(), Some(FUNCTION))));
         assert!(go_colors.contains(&("error".into(), Some(TYPE))));
+    }
+
+    #[test]
+    fn graphql_schemas_and_queries_get_colors() {
+        let text = "type Query {\n  user(id: ID!): User @deprecated(reason: \"old\")\n}\n# note\nenum Role { ADMIN }\n";
+        for path in ["schema.graphql", "schema.graphqls", "query.GQL"] {
+            let lines = source(path, text).unwrap();
+            let mut colors = Vec::new();
+            for line in &lines {
+                for span in line {
+                    colors.push((span.content.to_string(), span.style.fg));
+                }
+            }
+            assert!(colors.contains(&("type".into(), Some(KEYWORD))), "{path}");
+            assert!(colors.contains(&("Query".into(), Some(TYPE))));
+            assert!(colors.contains(&("ID".into(), Some(TYPE))));
+            assert!(colors.contains(&("User".into(), Some(TYPE))));
+            assert!(colors.contains(&("deprecated".into(), Some(FUNCTION))));
+            assert!(colors.contains(&("old".into(), Some(STRING))));
+            assert!(colors.contains(&(" note".into(), Some(COMMENT))));
+            assert!(colors.contains(&("ADMIN".into(), Some(CONSTANT))));
+        }
     }
 
     #[test]
