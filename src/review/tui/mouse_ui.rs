@@ -20,6 +20,8 @@ pub(super) enum MouseAction {
     CloseHelp,
     SelectRow(usize),
     SelectTab(usize),
+    /// 比較対象の選択で、ブランチ（0）とコミット（1）の一覧を切り替える
+    PickerList(usize),
     MarkRow(usize),
     ExpandGap {
         row: usize,
@@ -62,6 +64,17 @@ impl App {
         labels: &[&str],
         active: usize,
     ) {
+        self.draw_click_tabs_with(frame, area, labels, active, MouseAction::SelectTab);
+    }
+
+    pub(super) fn draw_click_tabs_with(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        labels: &[&str],
+        active: usize,
+        action: fn(usize) -> MouseAction,
+    ) {
         let divider = " │ ";
         let mut x = area.x;
         for (index, &label) in labels.iter().enumerate() {
@@ -69,7 +82,7 @@ impl App {
             let visible_width = width.min(area.right().saturating_sub(x));
             self.register_click(
                 Rect::new(x, area.y, visible_width, area.height.min(1)),
-                MouseAction::SelectTab(index),
+                action(index),
             );
             x = x
                 .saturating_add(width)
@@ -167,6 +180,12 @@ impl App {
             }
             MouseAction::SelectRow(index) => self.activate_mouse_row(index),
             MouseAction::SelectTab(index) => self.activate_mouse_tab(index),
+            MouseAction::PickerList(index) => {
+                let active = matches!(&self.overlay, Overlay::Branches(picker) if picker.commits);
+                if (index == 1) != active {
+                    self.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+                }
+            }
             MouseAction::ExpandGap {
                 row,
                 all,

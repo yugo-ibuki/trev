@@ -101,9 +101,29 @@ enum CodeView {
 
 struct Picker {
     target: usize,
+    /// true ならブランチではなく、比較先のブランチのコミットから選ぶ
+    commits: bool,
     query: String,
     caret: SearchCaret,
     selected: usize,
+}
+
+/// 比較先のブランチの新しい順のコミット。最初は COMMIT_PAGE 件で、
+/// 一覧の末尾から ↓ を押すと COMMIT_PAGE 件ずつ COMMIT_LIMIT 件まで読み足す。
+#[derive(Default)]
+struct CommitList {
+    head: String,
+    limit: usize,
+    choices: Vec<RefChoice>,
+}
+
+const COMMIT_PAGE: usize = 10;
+const COMMIT_LIMIT: usize = 100;
+
+impl CommitList {
+    fn has_more(&self) -> bool {
+        self.choices.len() == self.limit && self.limit < COMMIT_LIMIT
+    }
 }
 
 mod all_files;
@@ -305,6 +325,7 @@ struct App {
     clipboard: Option<arboard::Clipboard>,
     refs: Vec<RefChoice>,
     refs_job: Option<Job<Vec<RefChoice>>>,
+    commits: CommitList,
     indexes: HashMap<String, ReferenceIndex>,
     exclude_test_refs: bool,
     index_job: Option<(String, Job<ReferenceIndex>)>,
@@ -370,6 +391,7 @@ pub(super) fn run(
         clipboard: None,
         refs: Vec::new(),
         refs_job: None,
+        commits: Default::default(),
         indexes: HashMap::new(),
         exclude_test_refs: false,
         index_job: None,
@@ -641,6 +663,32 @@ impl App {
             }
             Err(error) => self.error = Some(format!("比較を切り替えられません: {error:#}")),
         }
+    }
+
+    /// コミット一覧をたどる起点。作業ツリーの比較では一時コミットではなく HEAD から読む。
+    fn commit_list_head(&self) -> String {
+        if self.comparison.worktree {
+            "HEAD".into()
+        } else {
+            self.comparison.head_commit.clone()
+        }
+    }
+
+    fn load_commits(&mut self, limit: usize) {
+        let head = self.commit_list_head();
+        match self.repository.recent_commits(&head, limit) {
+            Ok(choices) => self.commits = CommitList { head, limit, choices },
+            Err(error) => self.error = Some(format!("コミットを読み込めません: {error:#}")),
+        }
+    }
+
+    fn picker_choices(&self, picker: &Picker) -> Vec<&RefChoice> {
+        let choices = if picker.commits {
+            &self.commits.choices
+        } else {
+            &self.refs
+        };
+        matching_refs(choices, &picker.query)
     }
 
     fn head_label(&self) -> String {
@@ -949,18 +997,34 @@ impl App {
                 self.overlay = Overlay::Command(input, origin);
             }
             Overlay::Branches(mut picker) => {
-                let count = matching_refs(&self.refs, &picker.query).len();
+                let count = self.picker_choices(&picker).len();
+                let more = picker.commits && self.commits.has_more();
                 match key.code {
                     KeyCode::Esc => return false,
+                    KeyCode::Char('t') if key.modifiers == KeyModifiers::CONTROL => {
+                        picker.commits = !picker.commits;
+                        picker.selected = 0;
+                        if picker.commits && self.commits.head != self.commit_list_head() {
+                            self.load_commits(COMMIT_PAGE);
+                        }
+                    }
                     KeyCode::Tab | KeyCode::BackTab => {
                         picker.target = 1 - picker.target;
                     }
                     KeyCode::Up => picker.selected = shifted(picker.selected, -1, count),
+                    // 一覧の末尾から下へ進むと、続きのコミットを読み足す
+                    KeyCode::Down if more && picker.selected + 1 >= count => {
+                        self.load_commits(self.commits.limit + COMMIT_PAGE);
+                        let count = self.picker_choices(&picker).len();
+                        picker.selected = shifted(picker.selected, 1, count);
+                    }
                     KeyCode::Down => picker.selected = shifted(picker.selected, 1, count),
+                    // 「さらに読み込む」の行（クリックで選ばれる）
+                    KeyCode::Enter if more && picker.selected >= count => {
+                        self.load_commits(self.commits.limit + COMMIT_PAGE);
+                    }
                     KeyCode::Enter => {
-                        if let Some(choice) =
-                            matching_refs(&self.refs, &picker.query).get(picker.selected)
-                        {
+                        if let Some(choice) = self.picker_choices(&picker).get(picker.selected) {
                             let result = if picker.target == 0 && self.comparison.worktree {
                                 self.repository.compare_worktree(&choice.revision)
                             } else if picker.target == 0 {
@@ -1187,6 +1251,7 @@ impl App {
                 self.start_refs();
                 self.overlay = Overlay::Branches(Picker {
                     target: 0,
+                    commits: false,
                     query: String::new(),
                     caret: Default::default(),
                     selected: 0,
@@ -1414,6 +1479,9 @@ impl App {
                 }
                 Overlay::Source(_) => &[("ファイル内検索", "/")],
                 Overlay::Markdown(_) => &[("閉じる", "Esc"), ("次のページ", "Space"), ("先頭／末尾", "g/G")],
+                Overlay::Branches(_) => &[
+                    ("base／head", "Tab"), ("ブランチ／コミット", "Ctrl+T"), ("適用", "Enter"), ("戻る", "Esc"),
+                ],
                 _ => &[],
             }
         };
@@ -1976,7 +2044,7 @@ impl App {
         frame.render_widget(
             panel(
                 &format!(
-                    "選択先: {}  Tab:切替 Enter:適用 Esc:戻る",
+                    "選択先: {}  Tab:base/head Ctrl+T:ブランチ/コミット Enter:適用 Esc:戻る",
                     if picker.target == 0 { "base" } else { "head" }
                 ),
                 true,
@@ -1984,17 +2052,27 @@ impl App {
             area,
         );
         let regions = Layout::vertical([
-            Constraint::Length(2),
+            Constraint::Length(3),
             Constraint::Length(2),
             Constraint::Min(1),
             Constraint::Length(1),
         ])
         .split(area.inner(Margin::new(2, 1)));
+        let [target_tabs, list_tabs, _] = Layout::vertical([Constraint::Length(1); 3]).areas(regions[0]);
         self.draw_click_tabs(
             frame,
-            regions[0],
+            target_tabs,
             &["base（比較元）", "head（比較先）"],
             picker.target,
+        );
+        let head = self.head_label();
+        let commit_tab = format!("{head} のコミット");
+        self.draw_click_tabs_with(
+            frame,
+            list_tabs,
+            &["ブランチ", &commit_tab],
+            usize::from(picker.commits),
+            MouseAction::PickerList,
         );
         self.draw_click_buttons(
             frame,
@@ -2012,10 +2090,13 @@ impl App {
         draw_search_input(
             frame, field, "検索: ", &picker.query, Some(picker.caret), "", Style::default(),
         );
-        let choices = matching_refs(&self.refs, &picker.query);
+        let choices = self.picker_choices(picker);
+        let more = picker.commits && self.commits.has_more();
         if choices.is_empty() {
             frame.render_widget(
-                Paragraph::new(if self.refs_job.is_some() {
+                Paragraph::new(if picker.commits {
+                    "一致するコミットはありません"
+                } else if self.refs_job.is_some() {
                     "参照一覧を読み込み中…"
                 } else {
                     "一致する参照はありません"
@@ -2023,12 +2104,16 @@ impl App {
                 regions[2],
             );
         } else {
-            let items: Vec<ListItem> = choices
+            let mut items: Vec<ListItem> = choices
                 .iter()
                 .map(|choice| {
                     ListItem::new(format!("[{}] {}", clean(choice.kind), clean(&choice.label)))
                 })
                 .collect();
+            if more {
+                let label = format!("↓ さらに読み込む（最大 {COMMIT_LIMIT} 件）");
+                items.push(ListItem::new(label).style(Style::default().fg(Color::Gray)));
+            }
             let count = items.len();
             let mut state =
                 ListState::default().with_selected(Some(picker.selected.min(items.len() - 1)));
@@ -2310,6 +2395,10 @@ fn matching_refs<'a>(refs: &'a [RefChoice], query: &str) -> Vec<&'a RefChoice> {
 }
 
 fn short_ref(revision: &str) -> String {
+    let full_commit = revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if full_commit {
+        return revision[..7].to_owned();
+    }
     clean(
         revision
             .strip_prefix("refs/heads/")
@@ -2548,6 +2637,7 @@ mod tests {
             clipboard: None,
             refs: Vec::new(),
             refs_job: None,
+        commits: Default::default(),
             indexes: HashMap::new(),
             exclude_test_refs: false,
             index_job: None,
@@ -2836,6 +2926,7 @@ mod tests {
         });
         app.overlay = Overlay::Branches(Picker {
             target: 0,
+            commits: false,
             query: String::new(),
             caret: Default::default(),
             selected: 0,
@@ -2867,6 +2958,57 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_t_lists_head_commits_and_down_loads_more_up_to_the_limit() {
+        let (_fixture, mut app) = app();
+        let root = app.repository.root.clone();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git").current_dir(&root).args(args).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        for index in 0..105 {
+            let message = format!("change {index}");
+            git(&["-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty", "-m", &message]);
+        }
+        app.comparison.head = "HEAD".into();
+        app.comparison.head_commit = git(&["rev-parse", "HEAD"]);
+        app.focus = Focus::Files;
+        press(&mut app, KeyCode::Char('b'));
+        let ctrl_t = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
+        assert!(!app.key(ctrl_t));
+        assert!(matches!(&app.overlay, Overlay::Branches(picker) if picker.commits));
+        assert_eq!(app.commits.choices.len(), COMMIT_PAGE);
+        assert!(app.commits.choices[0].label.contains("change 104"));
+        for _ in 0..COMMIT_PAGE {
+            press(&mut app, KeyCode::Down);
+        }
+        assert_eq!(app.commits.choices.len(), COMMIT_PAGE * 2);
+        assert!(matches!(&app.overlay, Overlay::Branches(picker) if picker.selected == COMMIT_PAGE));
+        for _ in 0..200 {
+            press(&mut app, KeyCode::Down);
+        }
+        assert_eq!(app.commits.choices.len(), COMMIT_LIMIT);
+        assert!(!app.commits.has_more());
+
+        // コミットも検索で絞り込み、Enter で比較元にできる
+        for character in "change 100".chars() {
+            press(&mut app, KeyCode::Char(character));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.overlay, Overlay::None), "{:?}", app.error);
+        let expected = git(&["rev-parse", "HEAD~4"]);
+        assert_eq!(app.comparison.base, expected);
+        assert_eq!(short_ref(&app.comparison.base), expected[..7]);
+
+        // 戻すとブランチの一覧になる
+        press(&mut app, KeyCode::Char('b'));
+        assert!(!app.key(ctrl_t));
+        assert!(!app.key(ctrl_t));
+        assert!(matches!(&app.overlay, Overlay::Branches(picker) if !picker.commits));
+    }
+
+    #[test]
     fn all_overlays_render_in_short_and_narrow_terminals() {
         use ratatui::backend::TestBackend;
         let (_fixture, mut app) = app();
@@ -2878,6 +3020,7 @@ mod tests {
                     Overlay::Search("needle".into()),
                     Overlay::Branches(Picker {
                         target: 1,
+                        commits: false,
                         query: String::new(),
                         caret: Default::default(),
                         selected: 0,

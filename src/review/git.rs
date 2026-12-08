@@ -256,6 +256,33 @@ impl Repository {
         Ok(choices)
     }
 
+    /// revision から親をたどった、新しい順のコミットを最大 limit 件返す。
+    pub(super) fn recent_commits(&self, revision: &str, limit: usize) -> Result<Vec<RefChoice>> {
+        let limit = limit.to_string();
+        let output = self.git_bytes(&[
+            "log",
+            "-n",
+            &limit,
+            "--date=short",
+            "--format=%H%x00%h  %ad  %s（%an）",
+            "--end-of-options",
+            revision,
+            "--",
+        ])?;
+        let mut choices = Vec::new();
+        for line in text(&output)?.lines() {
+            let Some((commit, label)) = line.split_once('\0') else {
+                continue;
+            };
+            choices.push(RefChoice {
+                label: label.into(),
+                revision: commit.into(),
+                kind: "commit",
+            });
+        }
+        Ok(choices)
+    }
+
     pub(super) fn compare(&self, base: &str, head: &str) -> Result<Comparison> {
         let base_commit = self
             .resolve(base)
@@ -740,6 +767,25 @@ mod tests {
         let (commit, path) = deleted.source(&c);
         assert_eq!(repo.file_text(commit, path).unwrap(), "removed\n");
         assert!(repo.compare("--help", "HEAD").is_err());
+    }
+
+    #[test]
+    fn recent_commits_are_newest_first_and_limited() {
+        let f = Fixture::new();
+        for index in 0..3 {
+            f.write("a.txt", format!("{index}\n").as_bytes());
+            f.git(&["add", "--all"]);
+            f.git(&["commit", "-m", &format!("change {index}")]);
+        }
+        let repo = f.repo();
+        let head = repo.resolve("HEAD").unwrap();
+        let commits = repo.recent_commits("HEAD", 2).unwrap();
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].revision, head);
+        assert_eq!(commits[0].kind, "commit");
+        assert!(commits[0].label.contains("change 2"));
+        assert!(commits[1].label.contains("change 1"));
+        assert!(repo.recent_commits("--help", 2).is_err());
     }
 
     #[test]
