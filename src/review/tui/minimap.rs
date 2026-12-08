@@ -91,11 +91,9 @@ impl App {
                 (false, false) => Span::raw(" "),
             };
             let in_view = range.start < visible_end && self.diff_offset < range.end;
-            let thumb = if in_view {
-                Span::styled("┃", Style::default().fg(Color::Gray))
-            } else {
-                Span::styled("│", Style::default().fg(Color::DarkGray))
-            };
+            let symbol = if in_view { "┃" } else { "│" };
+            let thumb_color = self.diff_theme.minimap_thumb(in_view);
+            let thumb = Span::styled(symbol, Style::default().fg(thumb_color));
             let row_area = Rect::new(area.x, area.y + row as u16, area.width, 1);
             frame.render_widget(Paragraph::new(Line::from(vec![marker, thumb])), row_area);
             if clickable {
@@ -205,6 +203,40 @@ mod tests {
         assert!(app.diff_offset > 0);
         assert!(app.diff_offset <= line);
         assert!(line < app.diff_offset + app.page_height);
+    }
+
+    #[test]
+    fn light_theme_draws_the_visible_range_darker_than_the_rest() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let (_fixture, mut app) = super::super::tests::app();
+        app.diff_theme = intraline::DiffTheme::Light;
+        let mut lines = Vec::new();
+        for number in 1..=200 {
+            lines.push(DiffLine {
+                kind: LineKind::Context,
+                text: format!("line{number}"),
+                old_line: Some(number),
+                new_line: Some(number),
+            });
+        }
+        app.comparison.files[0].lines = lines;
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let mut visible = None;
+        let mut rest = None;
+        let buffer = terminal.backend().buffer();
+        for (area, action) in app.mouse_targets.borrow().iter() {
+            if let MouseAction::Minimap(_) = action {
+                let cell = &buffer[(area.x + 1, area.y)];
+                match cell.symbol() {
+                    "┃" => visible = Some(cell.fg),
+                    "│" => rest = Some(cell.fg),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(visible, Some(intraline::DiffTheme::Light.minimap_thumb(true)));
+        assert_eq!(rest, Some(intraline::DiffTheme::Light.minimap_thumb(false)));
     }
 
     #[test]

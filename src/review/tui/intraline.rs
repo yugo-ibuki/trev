@@ -70,6 +70,16 @@ impl DiffTheme {
         }
     }
 
+    /// ミニマップの帯。表示中の範囲は太線を濃く、それ以外は細線を薄くする。
+    pub(super) fn minimap_thumb(self, in_view: bool) -> Color {
+        match (self, in_view) {
+            (Self::Dark, true) => Color::Gray,
+            (Self::Dark, false) => Color::DarkGray,
+            (Self::Light, true) => Color::Rgb(31, 35, 40),
+            (Self::Light, false) => Color::Rgb(190, 195, 200),
+        }
+    }
+
     pub(super) fn search_background(self) -> Color {
         match self {
             Self::Dark => Color::DarkGray,
