@@ -118,6 +118,8 @@ mod file_kind;
 mod fold;
 mod help;
 mod intraline;
+mod markdown;
+use markdown::MarkdownView;
 mod minimap;
 mod mouse;
 mod mouse_ui;
@@ -259,6 +261,7 @@ enum Overlay {
     Branches(Picker),
     References { tab: usize, selected: usize },
     Source(Source),
+    Markdown(Box<MarkdownView>),
 }
 
 type Job<T> = Receiver<std::result::Result<T, String>>;
@@ -831,6 +834,7 @@ impl App {
             Overlay::AllFiles(search) => self.all_files_key(key, search),
             Overlay::SymbolPicker(picker) => self.symbol_picker_key(key, picker),
             Overlay::Symbols(search) => self.symbols_key(key, search),
+            Overlay::Markdown(view) => self.markdown_key(key, view),
             Overlay::Help(mut offset) => {
                 if self.help_editing {
                     match key.code {
@@ -1083,6 +1087,10 @@ impl App {
                         self.focus = Focus::Diff;
                         return false;
                     }
+                    KeyCode::Char('P') if markdown::is_markdown(&source.path) => {
+                        self.open_source_markdown_preview(source);
+                        return false;
+                    }
                     KeyCode::Esc | KeyCode::Char('q') => {
                         if source.from_browser {
                             if key.code == KeyCode::Esc || self.focus == Focus::Diff {
@@ -1145,6 +1153,7 @@ impl App {
             KeyCode::Char('E') => self.expand_visible_gap(true),
             KeyCode::Char('a') => self.toggle_full_file(),
             KeyCode::Char('A') => self.open_head_source(),
+            KeyCode::Char('P') => self.open_markdown_preview(),
             KeyCode::Char('D') if !self.file_browser.active => {
                 self.combined_diff = !self.combined_diff;
                 self.search_position = None;
@@ -1371,6 +1380,9 @@ impl App {
                 ""
             }
         )));
+        let markdown_file = self
+            .current()
+            .is_some_and(|index| markdown::is_markdown(self.comparison.files[index].path()));
         let hints: &[(&str, &str)] = if self.file_browser.editing {
             &[("絞り込みを確定", "Enter"), ("入力を消去", "Ctrl+U")]
         } else {
@@ -1382,6 +1394,10 @@ impl App {
                     ("操作一覧", "?"), ("ブランチ差分／未コミット", "w"), ("全差分／1ファイル", "D"),
                     ("パスで絞る", "p"), ("全ファイル", "f"), ("ツリー／一覧", "t"),
                 ],
+                Overlay::None if markdown_file => &[
+                    ("操作一覧", "?"), ("整形表示", "P"), ("差分を検索", "/"),
+                    ("省略区間を開閉", "ze"), ("全体／差分", "a"), ("全差分／1ファイル", "D"),
+                ],
                 Overlay::None => &[
                     ("操作一覧", "?"), ("差分を検索", "/"), ("定義／使用箇所", "Cmd+B"),
                     ("省略区間を開閉", "ze"), ("全体／差分", "a"), ("全差分／1ファイル", "D"),
@@ -1389,8 +1405,15 @@ impl App {
                 Overlay::Source(s) if s.symbols.is_some() => &[
                     ("全ファイルで開く", "Ctrl+G"), ("ジャンプ元に戻る", "Esc"), ("ファイル内検索", "/"), ("検索結果に戻る", "q"),
                 ],
+                Overlay::Source(s) if s.from_diff && markdown::is_markdown(&s.path) => {
+                    &[("差分に戻る", "A"), ("整形表示", "P"), ("ファイル内検索", "/")]
+                }
                 Overlay::Source(s) if s.from_diff => &[("差分に戻る", "A"), ("ファイル内検索", "/"), ("定義を探す", "gd")],
+                Overlay::Source(s) if markdown::is_markdown(&s.path) => {
+                    &[("整形表示", "P"), ("ファイル内検索", "/")]
+                }
                 Overlay::Source(_) => &[("ファイル内検索", "/")],
+                Overlay::Markdown(_) => &[("閉じる", "Esc"), ("次のページ", "Space"), ("先頭／末尾", "g/G")],
                 _ => &[],
             }
         };
@@ -1553,6 +1576,10 @@ impl App {
             Overlay::Branches(picker) => self.draw_picker(frame, picker),
             Overlay::References { tab, selected } => self.draw_references(frame, *tab, *selected),
             Overlay::Source(source) => self.draw_source(frame, source, panes[1]),
+            Overlay::Markdown(_) => {}
+        }
+        if matches!(self.overlay, Overlay::Markdown(_)) {
+            self.draw_markdown(frame);
         }
         if self.can_resize_panes() && panes[0].height > 2 {
             let left = panes[0];
