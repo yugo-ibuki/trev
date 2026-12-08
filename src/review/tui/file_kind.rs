@@ -15,8 +15,8 @@ enum FileKind {
 const CODE_EXTENSIONS: &[&str] = &[
     "rs", "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "dart", "py", "pyi", "go",
     "java", "kt", "kts", "swift", "rb", "c", "h", "cc", "cpp", "hpp", "cs", "php", "scala",
-    "vue", "svelte", "sh", "bash", "zsh", "lua", "sql", "ex", "exs", "elm", "hs", "m", "mm",
-    "graphql", "graphqls", "gql",
+    "vue", "svelte", "sh", "bash", "zsh", "zsh-theme", "fish", "lua", "sql", "ex", "exs", "elm",
+    "hs", "m", "mm", "graphql", "graphqls", "gql",
 ];
 
 const DOCUMENT_EXTENSIONS: &[&str] = &["md", "mdx", "markdown", "rst", "adoc", "txt"];
@@ -73,6 +73,8 @@ mod tests {
             ("src/review/tui.rs", FileKind::Code),
             ("apps/app/lib/main.dart", FileKind::Code),
             ("cmd/server/main.go", FileKind::Code),
+            ("scripts/deploy.sh", FileKind::Code),
+            ("functions/prompt.fish", FileKind::Code),
             ("tests/cli.rs", FileKind::Test),
             ("src/__tests__/button.tsx", FileKind::Test),
             ("app/test/widget_test.dart", FileKind::Test),

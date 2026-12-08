@@ -20,6 +20,23 @@ const MAX_LINE: usize = 16_384;
 
 fn extension(path: &str) -> Option<&'static str> {
     let filename = path.rsplit('/').next()?;
+    match filename.to_ascii_lowercase().as_str() {
+        ".bashrc"
+        | ".bash_aliases"
+        | ".bash_completions"
+        | ".bash_functions"
+        | ".bash_login"
+        | ".bash_logout"
+        | ".bash_profile"
+        | ".bash_variables"
+        | ".profile"
+        | ".zlogin"
+        | ".zlogout"
+        | ".zprofile"
+        | ".zshenv"
+        | ".zshrc" => return Some("sh"),
+        _ => {}
+    }
     let (_, extension) = filename.rsplit_once('.')?;
     match extension.to_ascii_lowercase().as_str() {
         "ts" | "mts" | "cts" => Some("ts"),
@@ -32,6 +49,8 @@ fn extension(path: &str) -> Option<&'static str> {
         "rs" => Some("rs"),
         "py" | "pyw" | "pyi" => Some("py"),
         "go" => Some("go"),
+        "sh" | "bash" | "zsh" | "zsh-theme" => Some("sh"),
+        "fish" => Some("fish"),
         "json" => Some("json"),
         "graphql" | "graphqls" | "gql" => Some("graphql"),
         "md" | "markdown" => Some("md"),
@@ -98,6 +117,12 @@ fn theme() -> &'static Theme {
             ("meta.mapping.key string", 8),
             // GraphQL: フィールドや引数の型の参照も、定義と同じ型の色にする
             ("variable.type.graphql", 4),
+            // Shell (sh / bash / zsh / fish): 展開される変数とコマンドのオプションを見分ける
+            (
+                "punctuation.definition.variable.shell, source.shell punctuation.section.expansion.parameter, variable.other.readwrite.shell, punctuation.definition.variable.fish, variable.other.fish",
+                8,
+            ),
+            ("variable.parameter.option.shell, variable.parameter.fish", 3),
             // Markdown
             ("markup.heading", 5),
             ("markup.bold", 3),
@@ -388,6 +413,63 @@ mod tests {
             assert!(colors.contains(&(" note".into(), Some(COMMENT))));
             assert!(colors.contains(&("ADMIN".into(), Some(CONSTANT))));
         }
+    }
+
+    #[test]
+    fn shell_scripts_for_bash_zsh_and_fish_get_colors() {
+        let posix_and_zsh = "export FOO=\"${BAR:-default}\" # note\nif [[ -f \"$HOME/.zshrc\" ]]; then\n  echo -n \"$FOO\" | tr a-z A-Z\nfi\n";
+        for path in [
+            "build.sh",
+            "build.SH",
+            "deploy.bash",
+            "prompt.zsh",
+            "robbyrussell.zsh-theme",
+            "home/.zshrc",
+            "home/.zshenv",
+            "home/.zprofile",
+            "home/.bashrc",
+            "home/.bash_profile",
+            "home/.profile",
+        ] {
+            let lines = source(path, posix_and_zsh).unwrap_or_else(|| panic!("no grammar for {path}"));
+            let mut colors = Vec::new();
+            for line in &lines {
+                for span in line {
+                    colors.push((span.content.to_string(), span.style.fg));
+                }
+            }
+            assert!(colors.contains(&("export".into(), Some(KEYWORD))), "{path}");
+            assert!(colors.contains(&("BAR".into(), Some(SPECIAL))), "{path}");
+            assert!(colors.contains(&("default".into(), Some(STRING))), "{path}");
+            assert!(colors.contains(&(" note".into(), Some(COMMENT))), "{path}");
+            assert!(colors.contains(&("if".into(), Some(KEYWORD))), "{path}");
+            assert!(colors.contains(&("HOME".into(), Some(SPECIAL))), "{path}");
+            assert!(colors.contains(&("echo".into(), Some(FUNCTION))), "{path}");
+            assert!(colors.contains(&("n".into(), Some(CONSTANT))), "{path}");
+            assert!(colors.contains(&("|".into(), Some(OPERATOR))), "{path}");
+        }
+
+        let fish = "function greet --argument-names name # note\n  if test -n \"$name\"\n    set -gx COUNT 42\n    echo \"hi $name\" | string upper\n  end\nend\n";
+        for path in ["config.fish", "functions/greet.FISH"] {
+            let lines = source(path, fish).unwrap_or_else(|| panic!("no grammar for {path}"));
+            let mut colors = Vec::new();
+            for line in &lines {
+                for span in line {
+                    colors.push((span.content.to_string(), span.style.fg));
+                }
+            }
+            assert!(colors.contains(&("function".into(), Some(KEYWORD))), "{path}");
+            assert!(colors.contains(&("greet".into(), Some(FUNCTION))), "{path}");
+            assert!(colors.contains(&("argument-names".into(), Some(CONSTANT))), "{path}");
+            assert!(colors.contains(&(" note".into(), Some(COMMENT))), "{path}");
+            assert!(colors.contains(&("name".into(), Some(SPECIAL))), "{path}");
+            assert!(colors.contains(&("42".into(), Some(CONSTANT))), "{path}");
+            assert!(colors.contains(&("hi ".into(), Some(STRING))), "{path}");
+            assert!(colors.contains(&("|".into(), Some(OPERATOR))), "{path}");
+            assert!(colors.contains(&("end".into(), Some(KEYWORD))), "{path}");
+        }
+
+        assert!(!supports("cpu.profile"));
     }
 
     #[test]
