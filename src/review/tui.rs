@@ -106,7 +106,14 @@ struct Picker {
     query: String,
     caret: SearchCaret,
     selected: usize,
+    /// 一覧の先頭に出す、今の base / head のままにする項目
+    current: [RefChoice; 2],
+    /// 選んだ base / head。両方そろったら比較を変える
+    picked: [Option<RefChoice>; 2],
 }
+
+/// 今の base / head のままにする項目の種類
+const CURRENT_CHOICE: &str = "現在";
 
 /// 比較先のブランチの新しい順のコミット。最初は COMMIT_PAGE 件で、
 /// 一覧の末尾から ↓ を押すと COMMIT_PAGE 件ずつ COMMIT_LIMIT 件まで読み足す。
@@ -682,13 +689,71 @@ impl App {
         }
     }
 
-    fn picker_choices(&self, picker: &Picker) -> Vec<&RefChoice> {
-        let choices = if picker.commits {
+    fn new_picker(&self) -> Picker {
+        let base = RefChoice {
+            label: short_ref(&self.comparison.base),
+            revision: self.comparison.base.clone(),
+            kind: CURRENT_CHOICE,
+        };
+        let head = RefChoice {
+            label: self.head_label(),
+            revision: self.comparison.head.clone(),
+            kind: CURRENT_CHOICE,
+        };
+        Picker {
+            target: 0,
+            commits: false,
+            query: String::new(),
+            caret: Default::default(),
+            selected: 0,
+            current: [base, head],
+            picked: [None, None],
+        }
+    }
+
+    /// 先頭に「今のまま」の項目、続けてブランチかコミットの一覧。どちらも検索語で絞る。
+    fn picker_choices<'a>(&'a self, picker: &'a Picker) -> Vec<&'a RefChoice> {
+        let list = if picker.commits {
             &self.commits.choices
         } else {
             &self.refs
         };
-        matching_refs(choices, &picker.query)
+        let current = std::slice::from_ref(&picker.current[picker.target]);
+        let mut choices = matching_refs(current, &picker.query);
+        let listed = matching_refs(list, &picker.query);
+        choices.extend(listed);
+        choices
+    }
+
+    /// base と head の両方を選んだら比較を変える。閉じてよければ true を返す。
+    fn apply_picked(&mut self, picker: &Picker) -> bool {
+        let [Some(base), Some(head)] = &picker.picked else {
+            return false;
+        };
+        let base_unchanged = base.kind == CURRENT_CHOICE;
+        let head_unchanged = head.kind == CURRENT_CHOICE;
+        if base_unchanged && head_unchanged {
+            return true;
+        }
+        // 作業ツリーとの比較で head をそのままにしたときは、作業ツリーとの比較を続ける
+        let result = if self.comparison.worktree && head_unchanged {
+            self.repository.compare_worktree(&base.revision)
+        } else {
+            self.repository.compare(&base.revision, &head.revision)
+        };
+        match result {
+            Ok(comparison) => {
+                if !comparison.worktree {
+                    self.worktree_return = None;
+                }
+                self.apply_comparison(comparison);
+                true
+            }
+            Err(error) => {
+                self.error = Some(format!("比較を変更できません: {error:#}"));
+                false
+            }
+        }
     }
 
     fn head_label(&self) -> String {
@@ -1023,28 +1088,19 @@ impl App {
                     KeyCode::Enter if more && picker.selected >= count => {
                         self.load_commits(self.commits.limit + COMMIT_PAGE);
                     }
+                    // 選んだ側を覚え、もう片方がまだなら続けてそちらを選ばせる
                     KeyCode::Enter => {
-                        if let Some(choice) = self.picker_choices(&picker).get(picker.selected) {
-                            let result = if picker.target == 0 && self.comparison.worktree {
-                                self.repository.compare_worktree(&choice.revision)
-                            } else if picker.target == 0 {
-                                let head = self.comparison.head.as_str();
-                                self.repository.compare(&choice.revision, head)
-                            } else {
-                                let base = self.comparison.base.as_str();
-                                self.repository.compare(base, &choice.revision)
-                            };
-                            match result {
-                                Ok(comparison) => {
-                                    if !comparison.worktree {
-                                        self.worktree_return = None;
-                                    }
-                                    self.apply_comparison(comparison);
-                                    return false;
-                                }
-                                Err(error) => {
-                                    self.error = Some(format!("比較を変更できません: {error:#}"))
-                                }
+                        let choice = self.picker_choices(&picker).get(picker.selected).copied().cloned();
+                        if let Some(choice) = choice {
+                            picker.picked[picker.target] = Some(choice);
+                            let other = 1 - picker.target;
+                            if picker.picked[other].is_none() {
+                                picker.target = other;
+                                picker.query.clear();
+                                picker.caret = Default::default();
+                                picker.selected = 0;
+                            } else if self.apply_picked(&picker) {
+                                return false;
                             }
                         }
                     }
@@ -1249,13 +1305,7 @@ impl App {
             }
             KeyCode::Char('b') => {
                 self.start_refs();
-                self.overlay = Overlay::Branches(Picker {
-                    target: 0,
-                    commits: false,
-                    query: String::new(),
-                    caret: Default::default(),
-                    selected: 0,
-                });
+                self.overlay = Overlay::Branches(self.new_picker());
             }
             KeyCode::Char('w') => self.toggle_worktree(),
             KeyCode::Char('r') => {
@@ -1480,7 +1530,7 @@ impl App {
                 Overlay::Source(_) => &[("ファイル内検索", "/")],
                 Overlay::Markdown(_) => &[("閉じる", "Esc"), ("次のページ", "Space"), ("先頭／末尾", "g/G")],
                 Overlay::Branches(_) => &[
-                    ("base／head", "Tab"), ("ブランチ／コミット", "Ctrl+T"), ("適用", "Enter"), ("戻る", "Esc"),
+                    ("選択（両方で適用）", "Enter"), ("base／head", "Tab"), ("ブランチ／コミット", "Ctrl+T"), ("戻る", "Esc"),
                 ],
                 _ => &[],
             }
@@ -2044,7 +2094,7 @@ impl App {
         frame.render_widget(
             panel(
                 &format!(
-                    "選択先: {}  Tab:base/head Ctrl+T:ブランチ/コミット Enter:適用 Esc:戻る",
+                    "選択先: {}  Tab:base/head Ctrl+T:ブランチ/コミット Enter:選択（両方選ぶと適用） Esc:戻る",
                     if picker.target == 0 { "base" } else { "head" }
                 ),
                 true,
@@ -2081,12 +2131,12 @@ impl App {
         );
         let [current, field] =
             Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(regions[1]);
-        let revision = if picker.target == 0 {
-            short_ref(&self.comparison.base)
-        } else {
-            self.head_label()
+        let status = |index: usize| match &picker.picked[index] {
+            Some(choice) => format!("{} ✓", clean(&choice.label)),
+            None => "未選択".to_owned(),
         };
-        frame.render_widget(Paragraph::new(format!("現在: {revision}")), current);
+        let summary = format!("base: {}  →  head: {}", status(0), status(1));
+        frame.render_widget(Paragraph::new(summary), current);
         draw_search_input(
             frame, field, "検索: ", &picker.query, Some(picker.caret), "", Style::default(),
         );
@@ -2924,13 +2974,12 @@ mod tests {
             revision: "missing".into(),
             kind: "branch",
         });
-        app.overlay = Overlay::Branches(Picker {
-            target: 0,
-            commits: false,
-            query: String::new(),
-            caret: Default::default(),
-            selected: 0,
-        });
+        app.overlay = Overlay::Branches(app.new_picker());
+        // base に壊れた参照を選び、head は今のまま
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.error.is_none());
+        assert!(matches!(&app.overlay, Overlay::Branches(picker) if picker.target == 1));
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.comparison.base, "refs/heads/main");
         assert_eq!(app.current(), Some(1));
@@ -2980,11 +3029,12 @@ mod tests {
         assert!(matches!(&app.overlay, Overlay::Branches(picker) if picker.commits));
         assert_eq!(app.commits.choices.len(), COMMIT_PAGE);
         assert!(app.commits.choices[0].label.contains("change 104"));
-        for _ in 0..COMMIT_PAGE {
+        // 先頭の「今のまま」の項目のぶん、1 行多い
+        for _ in 0..=COMMIT_PAGE {
             press(&mut app, KeyCode::Down);
         }
         assert_eq!(app.commits.choices.len(), COMMIT_PAGE * 2);
-        assert!(matches!(&app.overlay, Overlay::Branches(picker) if picker.selected == COMMIT_PAGE));
+        assert!(matches!(&app.overlay, Overlay::Branches(picker) if picker.selected == COMMIT_PAGE + 1));
         for _ in 0..200 {
             press(&mut app, KeyCode::Down);
         }
@@ -2995,6 +3045,9 @@ mod tests {
         for character in "change 100".chars() {
             press(&mut app, KeyCode::Char(character));
         }
+        press(&mut app, KeyCode::Enter);
+        // base を選ぶと head の選択に移り、先頭の「今のまま」で適用する
+        assert!(matches!(&app.overlay, Overlay::Branches(picker) if picker.target == 1 && picker.query.is_empty()));
         press(&mut app, KeyCode::Enter);
         assert!(matches!(app.overlay, Overlay::None), "{:?}", app.error);
         let expected = git(&["rev-parse", "HEAD~4"]);
@@ -3018,13 +3071,7 @@ mod tests {
                     Overlay::None,
                     Overlay::Help(0),
                     Overlay::Search("needle".into()),
-                    Overlay::Branches(Picker {
-                        target: 1,
-                        commits: false,
-                        query: String::new(),
-                        caret: Default::default(),
-                        selected: 0,
-                    }),
+                    Overlay::Branches(app.new_picker()),
                     Overlay::References {
                         tab: 1,
                         selected: 0,
