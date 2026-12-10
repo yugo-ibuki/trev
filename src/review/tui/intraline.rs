@@ -30,17 +30,29 @@ pub(super) enum DiffTheme {
 }
 
 impl DiffTheme {
-    pub(super) fn detect(no_color: bool) -> Self {
-        match std::env::var("TREV_THEME").as_deref() {
-            Ok("light") => Self::Light,
-            Ok("dark") => Self::Dark,
-            _ if !no_color && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() => {
-                match terminal_colorsaurus::theme_mode(Default::default()) {
-                    Ok(terminal_colorsaurus::ThemeMode::Light) => Self::Light,
-                    _ => Self::Dark,
-                }
-            }
+    /// 起動時の配色。環境変数 TREV_THEME、設定画面で選んだ値、端末の背景色の順に見る。
+    pub(super) fn detect(choice: super::settings::ThemeChoice, no_color: bool) -> Self {
+        use super::settings::ThemeChoice;
+        match (std::env::var("TREV_THEME").as_deref(), choice) {
+            (Ok("light"), _) => Self::Light,
+            (Ok("dark"), _) => Self::Dark,
+            (_, ThemeChoice::Light) => Self::Light,
+            (_, ThemeChoice::Dark) => Self::Dark,
+            _ if !no_color => Self::from_terminal().unwrap_or_default(),
             _ => Self::Dark,
+        }
+    }
+
+    /// 端末に背景色を問い合わせて決める。端末につながっていないときや、答えが返らないときは None。
+    /// OS の外観設定は端末の配色と食い違うことがあるので見ない。
+    pub(super) fn from_terminal() -> Option<Self> {
+        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            return None;
+        }
+        match terminal_colorsaurus::theme_mode(Default::default()) {
+            Ok(terminal_colorsaurus::ThemeMode::Light) => Some(Self::Light),
+            Ok(terminal_colorsaurus::ThemeMode::Dark) => Some(Self::Dark),
+            Err(_) => None,
         }
     }
 
@@ -48,6 +60,14 @@ impl DiffTheme {
         match self {
             Self::Dark => CODE_FOREGROUND,
             Self::Light => Color::Rgb(31, 35, 40),
+        }
+    }
+
+    /// 変更のない行の文字色
+    pub(super) fn context_foreground(self) -> Color {
+        match self {
+            Self::Dark => Color::Gray,
+            Self::Light => Color::Rgb(66, 74, 83),
         }
     }
 

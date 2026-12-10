@@ -219,6 +219,7 @@ impl App {
                 return;
             }
             Overlay::Branches(picker) => picker.selected = index,
+            Overlay::Settings(selected) => *selected = index,
             Overlay::References { selected, .. } => {
                 *selected = index;
                 return;

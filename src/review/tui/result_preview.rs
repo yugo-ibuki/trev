@@ -191,6 +191,9 @@ impl App {
                 } else {
                     let start = excerpt_start(lines.len(), target.line, inner.height as usize);
                     let mut rows = excerpt(lines, target.line, inner.height as usize);
+                    for row in &mut rows {
+                        self.diff_theme.recolor_tokens(&mut row.spans);
+                    }
                     self.paint_source_changes(
                         frame,
                         inner,

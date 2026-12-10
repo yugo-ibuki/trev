@@ -153,6 +153,7 @@ mod mouse_ui;
 use mouse_ui::MouseAction;
 mod result_preview;
 mod search_input;
+mod settings;
 use search_input::{draw_search_input, SearchCaret};
 mod symbols;
 use crate::review::symbols::SymbolMode;
@@ -289,6 +290,8 @@ enum Overlay {
     References { tab: usize, selected: usize },
     Source(Source),
     Markdown(Box<MarkdownView>),
+    /// 設定画面。値は選んでいる項目の位置
+    Settings(usize),
 }
 
 type Job<T> = Receiver<std::result::Result<T, String>>;
@@ -342,6 +345,8 @@ struct App {
     help_page: u16,
     history: blame::History,
     diff_theme: intraline::DiffTheme,
+    settings: settings::Settings,
+    settings_path: std::path::PathBuf,
     colors: VecDeque<(ColorKey, DiffColors)>,
     result_preview: result_preview::Preview,
     colors_job: Option<(ColorKey, Job<DiffColors>)>,
@@ -375,6 +380,9 @@ pub(super) fn run(
     viewed: ViewedStore,
 ) -> Result<()> {
     let no_color = std::env::var("NO_COLOR").is_ok_and(|value| !value.is_empty());
+    let settings_path = crate::paths::data_dir().join("review-settings.json");
+    let settings = settings::Settings::load(&settings_path);
+    let diff_theme = intraline::DiffTheme::detect(settings.theme, no_color);
     let mut app = App {
         repository,
         comparison,
@@ -407,7 +415,9 @@ pub(super) fn run(
         help_max: 0,
         help_page: 1,
         history: Default::default(),
-        diff_theme: intraline::DiffTheme::detect(no_color),
+        diff_theme,
+        settings,
+        settings_path,
         colors: VecDeque::new(),
         result_preview: Default::default(),
         colors_job: None,
@@ -948,6 +958,7 @@ impl App {
             Overlay::SymbolPicker(picker) => self.symbol_picker_key(key, picker),
             Overlay::Symbols(search) => self.symbols_key(key, search),
             Overlay::Markdown(view) => self.markdown_key(key, view),
+            Overlay::Settings(selected) => self.settings_key(key, selected),
             Overlay::Help(mut offset) => {
                 if self.help_editing {
                     match key.code {
@@ -1274,6 +1285,7 @@ impl App {
             KeyCode::Char('a') => self.toggle_full_file(),
             KeyCode::Char('A') => self.open_head_source(),
             KeyCode::Char('P') => self.open_markdown_preview(),
+            KeyCode::Char('S') => self.open_settings(),
             KeyCode::Char('D') if !self.file_browser.active => {
                 self.combined_diff = !self.combined_diff;
                 self.search_position = None;
@@ -1529,6 +1541,7 @@ impl App {
                 }
                 Overlay::Source(_) => &[("ファイル内検索", "/")],
                 Overlay::Markdown(_) => &[("閉じる", "Esc"), ("次のページ", "Space"), ("先頭／末尾", "g/G")],
+                Overlay::Settings(_) => &[("選ぶ", "j/k"), ("決定", "Enter"), ("閉じる", "Esc")],
                 Overlay::Branches(_) => &[
                     ("選択（両方で適用）", "Enter"), ("base／head", "Tab"), ("ブランチ／コミット", "Ctrl+T"), ("戻る", "Esc"),
                 ],
@@ -1639,6 +1652,7 @@ impl App {
                     ("前の一致", MouseAction::Key(KeyCode::Char('N'))),
                     ("次の一致", MouseAction::Key(KeyCode::Char('n'))),
                     ("ヘルプ", MouseAction::Key(KeyCode::Char('?'))),
+                    ("設定", MouseAction::Key(KeyCode::Char('S'))),
                     ("終了", MouseAction::Quit),
                 ],
             );
@@ -1695,6 +1709,7 @@ impl App {
             Overlay::References { tab, selected } => self.draw_references(frame, *tab, *selected),
             Overlay::Source(source) => self.draw_source(frame, source, panes[1]),
             Overlay::Markdown(_) => {}
+            Overlay::Settings(selected) => self.draw_settings(frame, *selected),
         }
         if matches!(self.overlay, Overlay::Markdown(_)) {
             self.draw_markdown(frame);
@@ -1968,7 +1983,7 @@ impl App {
             let text_color = match line.kind {
                 LineKind::Header => color,
                 LineKind::Added | LineKind::Removed => self.diff_theme.foreground(),
-                LineKind::Context => Color::Gray,
+                LineKind::Context => self.diff_theme.context_foreground(),
             };
             let style = if line.kind != LineKind::Header
                 && !self.query.is_empty()
@@ -1993,9 +2008,8 @@ impl App {
                 .and_then(|colors| colors.get(line_index))
                 .and_then(Option::as_ref);
             let mut code = code_line(&text, line_colors, style);
-            if changed {
-                self.diff_theme.recolor_tokens(&mut code.spans);
-            }
+            // 白背景では、シンタックスハイライトも濃い色に置き換える
+            self.diff_theme.recolor_tokens(&mut code.spans);
             lines.push(intraline::emphasize_changes(
                 code,
                 &file.lines,
@@ -2355,6 +2369,7 @@ impl App {
                     source.colors.as_ref().and_then(|colors| colors.get(index)),
                     style,
                 );
+                self.diff_theme.recolor_tokens(&mut line.spans);
                 line.spans.insert(
                     0,
                     Span::styled(
@@ -2697,6 +2712,8 @@ mod tests {
             help_page: 1,
             history: Default::default(),
             diff_theme: Default::default(),
+            settings: Default::default(),
+            settings_path: path.join("settings.json"),
             colors: VecDeque::new(),
             result_preview: Default::default(),
             colors_job: None,
