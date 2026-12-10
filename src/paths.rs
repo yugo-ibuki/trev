@@ -63,13 +63,20 @@ pub fn lock(name: &str) -> Result<File> {
         .write(true)
         .open(&path)
         .with_context(|| format!("{} を開けません", path.display()))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => {
-            bail!("同じ処理（{name}）が別に実行中です。終わってからもう一度実行してください")
-        }
-        Err(TryLockError::Error(e)) => {
-            Err(e).with_context(|| format!("{} をロックできません", path.display()))
+    // 別のスレッドが git などを起動した瞬間は、子プロセスがこのファイルを一時的に引き継いで
+    // ロックが残ることがある。すぐ外れるので、少し待ってから諦める
+    for _ in 0..LOCK_RETRIES {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_RETRY_INTERVAL),
+            Err(TryLockError::Error(e)) => {
+                return Err(e).with_context(|| format!("{} をロックできません", path.display()));
+            }
         }
     }
+    bail!("同じ処理（{name}）が別に実行中です。終わってからもう一度実行してください")
 }
+
+/// ロックが空くのを待つ回数と間隔（合わせて最大 1 秒）
+const LOCK_RETRIES: usize = 50;
+const LOCK_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
