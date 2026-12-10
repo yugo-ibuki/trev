@@ -745,6 +745,15 @@ impl App {
             if browser.active && browser.ignored.contains(&browser.paths[*index]))
     }
 
+    /// 全ファイルの一覧で選んでいるファイルかフォルダのパス
+    pub(super) fn browser_selected_path(&self) -> Option<String> {
+        let browser = &self.file_browser;
+        match browser.rows.get(browser.selected)? {
+            TreeRow::File { index, .. } => browser.paths.get(*index).cloned(),
+            TreeRow::Dir { key, .. } => Some(key.clone()),
+        }
+    }
+
     pub(super) fn browser_loading_source(&self) -> bool {
         self.file_browser.requested_source.is_some()
     }

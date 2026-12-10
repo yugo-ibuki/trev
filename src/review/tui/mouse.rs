@@ -221,6 +221,7 @@ impl App {
         }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                self.mouse_dragged = false;
                 self.mouse_down = self
                     .mouse_hit(mouse.column, mouse.row)
                     .map(|hit| (mouse.column, mouse.row, hit));
@@ -229,6 +230,21 @@ impl App {
             MouseEventKind::Drag(MouseButton::Left) => {
                 if let Some((_, _, MouseHit::Divider(offset))) = self.mouse_down {
                     return self.resize_from_mouse(mouse.column, offset);
+                }
+                // コードの上でのドラッグは文字の選択にする。コードの外に出たら選択を変えない
+                if let Some((_, _, MouseHit::Code(row, byte))) = self.mouse_down {
+                    let hit = self
+                        .code_viewport
+                        .borrow()
+                        .as_ref()
+                        .and_then(|view| view.hit(mouse.column, mouse.row));
+                    let Some((end_row, end_byte)) = hit else {
+                        return false;
+                    };
+                    let start = cursor::Position { row, byte };
+                    let end = cursor::Position { row: end_row, byte: end_byte };
+                    self.mouse_dragged = true;
+                    return self.drag_code_selection(start, end);
                 }
                 self.mouse_down = None;
                 false
@@ -241,6 +257,9 @@ impl App {
                 let Some((column, row, hit)) = self.mouse_down.take() else {
                     return false;
                 };
+                if std::mem::take(&mut self.mouse_dragged) {
+                    return false;
+                }
                 if let MouseHit::Divider(offset) = hit {
                     let moved = column != mouse.column
                         || self.mouse_panes[1].x != column.saturating_add(offset);
@@ -353,6 +372,43 @@ impl App {
 mod tests {
     use super::*;
     use ratatui::{buffer::Buffer, widgets::Widget};
+
+    #[test]
+    fn dragging_over_code_selects_text_like_visual_mode() {
+        let (_fixture, mut app) = super::super::tests::app();
+        app.focus = Focus::Files;
+        app.record_code_viewport(
+            Rect::new(10, 10, 30, 2),
+            0,
+            0,
+            &[Line::from("old needle"), Line::from("new value")],
+            vec![0, 0],
+        );
+        let event = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.mouse(event(MouseEventKind::Down(MouseButton::Left), 14, 10));
+        assert!(app.mouse(event(MouseEventKind::Drag(MouseButton::Left), 16, 11)));
+        // コードの外へ出ても、選んだ範囲はそのまま
+        assert!(!app.mouse(event(MouseEventKind::Drag(MouseButton::Left), 60, 11)));
+        assert!(!app.mouse(event(MouseEventKind::Up(MouseButton::Left), 60, 11)));
+        assert!(app.focus == Focus::Diff);
+        assert!(matches!(app.overlay, Overlay::None));
+        assert_eq!(app.cursor.anchor, Some(cursor::Position { row: 0, byte: 4 }));
+        assert_eq!(app.cursor.position, Some(cursor::Position { row: 1, byte: 6 }));
+        assert!(app.cursor.selected(0, 8));
+        assert!(app.cursor.selected(1, 0));
+        assert!(!app.cursor.selected(1, 7));
+
+        // 動かさずに離したときは、これまでどおりカーソルを置くだけ
+        app.mouse(event(MouseEventKind::Down(MouseButton::Left), 12, 11));
+        assert!(app.mouse(event(MouseEventKind::Up(MouseButton::Left), 12, 11)));
+        assert_eq!(app.cursor.anchor, None);
+        assert_eq!(app.cursor.position, Some(cursor::Position { row: 1, byte: 2 }));
+    }
 
     #[test]
     fn code_clicks_place_the_cursor_and_wheel_preserves_keyboard_focus() {

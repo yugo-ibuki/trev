@@ -462,6 +462,19 @@ impl App {
         true
     }
 
+    /// ドラッグで、押した位置から今の位置までを選ぶ（v で選んだのと同じ状態にする）。
+    pub(super) fn drag_code_selection(&mut self, start: Position, end: Position) -> bool {
+        if !self.place_code_cursor(start.row, start.byte) || !self.cursor_rows().valid(end.row) {
+            return false;
+        }
+        let mut cursor = self.take_cursor();
+        cursor.anchor = cursor.position;
+        cursor.position = Some(end);
+        cursor.linewise = false;
+        self.put_cursor(cursor);
+        true
+    }
+
     pub(super) fn prepare_code_cursor(&mut self) {
         if !self.code_cursor_visible() {
             return;
@@ -667,6 +680,11 @@ impl App {
                     cursor.pending_yank = true;
                     cursor.count = count;
                 }
+                true
+            }
+            // yp: 表示中のファイルのパスをコピーする
+            KeyCode::Char('p') if yank => {
+                self.copy_path();
                 true
             }
             KeyCode::Char('g') if !pending_g => {

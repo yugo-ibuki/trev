@@ -140,6 +140,7 @@ mod file_tree;
 use file_tree::Row as TreeRow;
 mod blame;
 mod context;
+mod copy_path;
 mod cursor;
 mod file_kind;
 mod fold;
@@ -331,6 +332,8 @@ struct App {
     search_position: Option<(usize, usize)>,
     overlay: Overlay,
     error: Option<String>,
+    /// コピーしたときなど、うまくいったことを知らせる一言
+    notice: Option<String>,
     // Retain the clipboard owner while the TUI runs, including on Linux.
     clipboard: Option<arboard::Clipboard>,
     refs: Vec<RefChoice>,
@@ -352,6 +355,8 @@ struct App {
     colors_job: Option<(ColorKey, Job<DiffColors>)>,
     code_viewport: std::cell::RefCell<Option<mouse::CodeViewport>>,
     mouse_down: Option<(u16, u16, mouse::MouseHit)>,
+    /// 押したあとにコードの上をドラッグして文字を選んだか（離してもクリックとして扱わない）
+    mouse_dragged: bool,
     expanded: Option<context::Expanded>,
     context_job: Option<Job<context::Expanded>>,
     head_source_job: Option<(ColorKey, Job<String>)>,
@@ -403,6 +408,7 @@ pub(super) fn run(
         search_position: None,
         overlay: Overlay::None,
         error: None,
+        notice: None,
         clipboard: None,
         refs: Vec::new(),
         refs_job: None,
@@ -423,6 +429,7 @@ pub(super) fn run(
         colors_job: None,
         code_viewport: Default::default(),
         mouse_down: None,
+        mouse_dragged: false,
         expanded: None,
         context_job: None,
         head_source_job: None,
@@ -861,6 +868,7 @@ impl App {
             return true;
         }
         self.error = None;
+        self.notice = None;
         if !self.file_browser.editing && self.file_tab_key(key) {
             return false;
         }
@@ -915,6 +923,10 @@ impl App {
             }
             if key.code == KeyCode::Char('p') {
                 self.start_path_filter();
+                return false;
+            }
+            if key.code == KeyCode::Char('y') {
+                self.copy_path();
                 return false;
             }
             if key.code == KeyCode::Char('t') && !self.file_browser.active {
@@ -1593,7 +1605,12 @@ impl App {
                 Overlay::Source(s) if !s.find.query.is_empty() => Some(&s.find),
                 _ => None,
             };
-            let (text, color) = self.error.as_ref().map_or_else(
+            let message = self
+                .error
+                .as_ref()
+                .map(|error| (clean(error), Color::Red))
+                .or_else(|| self.notice.as_ref().map(|notice| (clean(notice), Color::Green)));
+            let (text, color) = message.map_or_else(
                 || {
                     (
                         if self.esc_armed {
@@ -1635,7 +1652,7 @@ impl App {
                         Color::Gray,
                     )
                 },
-                |error| (clean(error), Color::Red),
+                |message| message,
             );
             frame.render_widget(
                 Paragraph::new(text).style(Style::default().fg(color)),
@@ -2699,6 +2716,7 @@ mod tests {
             search_position: None,
             overlay: Overlay::None,
             error: None,
+        notice: None,
             clipboard: None,
             refs: Vec::new(),
             refs_job: None,
@@ -2719,6 +2737,7 @@ mod tests {
             colors_job: None,
             code_viewport: Default::default(),
             mouse_down: None,
+            mouse_dragged: false,
             expanded: None,
             context_job: None,
             head_source_job: None,
