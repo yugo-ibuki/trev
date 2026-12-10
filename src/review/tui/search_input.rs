@@ -16,8 +16,10 @@ impl SearchCaret {
         let at = self.at(text);
         let previous = || text[..at].char_indices().next_back().map_or(0, |(i, _)| i);
         let next = || at + text[at..].chars().next().map_or(0, char::len_utf8);
-        let clear_left = key.modifiers.contains(KeyModifiers::SUPER)
-            && matches!(key.code, KeyCode::Backspace | KeyCode::Delete);
+        // macOS の多くの端末は ⌘ + Delete を Ctrl+U（0x15）として送るため、両方をカーソルより左の全消去として扱う。
+        let clear_left = (key.modifiers.contains(KeyModifiers::SUPER)
+            && matches!(key.code, KeyCode::Backspace | KeyCode::Delete))
+            || (key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('u'));
         let (new_at, changed) = if clear_left {
             text.drain(..at);
             (0, at != 0)
@@ -117,7 +119,11 @@ mod tests {
 
     #[test]
     fn command_delete_preserves_unicode_text_to_the_right_of_the_caret() {
-        for key in [KeyCode::Backspace, KeyCode::Delete] {
+        for event in [
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::SUPER),
+            KeyEvent::new(KeyCode::Delete, KeyModifiers::SUPER),
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        ] {
             let mut caret = SearchCaret::default();
             let mut text = "先頭残す".to_owned();
             for _ in 0..2 {
@@ -127,8 +133,9 @@ mod tests {
                     4096
                 ));
             }
-            assert!(caret.edit(&mut text, KeyEvent::new(key, KeyModifiers::SUPER), 4096));
+            assert!(caret.edit(&mut text, event, 4096));
             assert_eq!(text, "残す");
+            assert!(!caret.edit(&mut text, event, 4096));
             assert!(caret.edit(
                 &mut text,
                 KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),

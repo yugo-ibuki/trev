@@ -129,10 +129,6 @@ impl App {
                 browser.editing = false;
                 return;
             }
-            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-                browser.query.clear();
-                browser.caret = SearchCaret::default();
-            }
             _ => {
                 if !browser.caret.edit(&mut browser.query, key, 4096) {
                     return;
