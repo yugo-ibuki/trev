@@ -519,7 +519,8 @@ impl App {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if control {
             if let KeyCode::Char(direction @ ('h' | 'l')) = key.code {
-                let edge = if direction == 'h' { '0' } else { '$' };
+                // Ctrl+H は ^ と同じく、字下げの空白を飛ばした最初の文字へ移る
+                let edge = if direction == 'h' { '^' } else { '$' };
                 cursor.cancel_pending();
                 cursor.line_edge(&self.cursor_rows(), edge);
                 self.reveal_code_cursor(&cursor);
@@ -1069,9 +1070,9 @@ mod tests {
     }
 
     #[test]
-    fn control_h_and_l_jump_to_the_edges_of_the_current_line() {
+    fn control_h_and_l_jump_to_the_first_character_and_end_of_the_current_line() {
         let (_fixture, mut app) = source_app("  abc日本");
-        for (key, byte) in [('l', "  abc日".len()), ('h', 0)] {
+        for (key, byte) in [('l', "  abc日".len()), ('h', 2)] {
             app.key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL));
             assert_eq!(source_position(&app), Position { row: 0, byte });
         }
