@@ -162,7 +162,7 @@ impl App {
                 self.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
             }
             MouseAction::RevealInBrowser => {
-                self.key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+                self.key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::NONE));
             }
             MouseAction::FileTab(index) => self.open_file_tab(index),
             MouseAction::CloseOtherFileTabs => self.close_other_file_tabs(),

@@ -724,7 +724,7 @@ impl App {
                 cursor.linewise = linewise;
                 true
             }
-            KeyCode::Char(c @ ('h' | 'j' | 'k' | 'l' | 'w' | 'b' | 'e' | 'W' | 'B' | 'E')) => {
+            KeyCode::Char(c @ ('h' | 'j' | 'k' | 'l' | 'w' | 'b' | 'e' | 'W' | 'B')) => {
                 for _ in 0..count.max(1) {
                     let previous = cursor.position;
                     if matches!(c, 'h' | 'j' | 'k' | 'l') {

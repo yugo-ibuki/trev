@@ -321,6 +321,68 @@ impl App {
         }
     }
 
+    pub(super) fn target_diff_in_filer(&mut self) {
+        let Some(index) = self.current() else { return };
+        let file = &self.comparison.files[index];
+        let path = file.path().to_owned();
+        let deleted = file.status == 'D';
+        if self.file_browser.active && !deleted {
+            self.ensure_browser_paths();
+            if self.file_browser.paths_job.is_some() {
+                self.focus = Focus::Files;
+                return;
+            }
+            if self.file_browser.paths.iter().any(|p| p == &path) {
+                self.clear_browser_filter_if_hidden(&path);
+                if let Some(pos) = self.file_browser.paths.iter().position(|p| p == &path) {
+                    self.file_browser.select_path(pos);
+                }
+                self.focus = Focus::Files;
+                return;
+            }
+        }
+        self.file_browser.active = false;
+        self.clear_browser_filter_if_hidden(&path);
+        if self.only_unviewed
+            && self
+                .viewed
+                .is_viewed(&self.comparison, &self.comparison.files[index])
+        {
+            self.only_unviewed = false;
+        }
+        if let Some(selected) = self.visible().iter().position(|&i| i == index) {
+            self.selected = selected;
+        }
+        self.reveal_file(index);
+        self.focus = Focus::Files;
+    }
+
+    pub(super) fn target_browser_source_in_filer(&mut self, path: &str) {
+        self.ensure_browser_paths();
+        self.file_browser.active = true;
+        self.clear_browser_filter_if_hidden(path);
+        if let Some(pos) = self.file_browser.paths.iter().position(|p| p == path) {
+            self.file_browser.select_path(pos);
+        }
+        self.focus = Focus::Files;
+    }
+
+    pub(super) fn draw_filer_target_button(&self, frame: &mut Frame, area: Rect) {
+        let active_pane = matches!(self.overlay, Overlay::None) || self.inline_code();
+        let has_open_file = matches!(self.overlay, Overlay::Source(_)) || self.current().is_some();
+        if !active_pane || !has_open_file || area.height == 0 {
+            return;
+        }
+        let label = Span::styled("[位置]", Style::default().fg(Color::Cyan));
+        let width = label.width() as u16;
+        if area.width < width + 4 {
+            return;
+        }
+        let button = Rect::new(area.right().saturating_sub(width + 1), area.y, width, 1);
+        self.register_click(button, MouseAction::RevealInBrowser);
+        frame.render_widget(Paragraph::new(label), button);
+    }
+
     pub(super) fn reveal_diff_tab(&mut self, index: usize) {
         self.file_browser.requested_source = None;
         self.file_browser.tab_position = None;
@@ -640,6 +702,7 @@ impl App {
         );
         let inner = block.inner(area);
         frame.render_widget(block, area);
+        self.draw_filer_target_button(frame, area);
         let message = if browser.paths_job.is_some() {
             Some("読み込み中…")
         } else if let Some(error) = &browser.error {
@@ -1044,5 +1107,83 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert!(matches!(app.overlay, Overlay::None));
         assert!(app.file_browser.active);
+    }
+
+    #[test]
+    fn ctrl_g_and_target_button_focus_the_open_file_in_the_active_filer() {
+        let (_fixture, mut app) = app();
+        app.comparison.files[1].old_path = "src/nested/target.rs".into();
+        app.comparison.files[1].new_path = "src/nested/target.rs".into();
+        app.selected = 1;
+        app.focus = Focus::Diff;
+        app.collapsed.extend(["src".into(), "src/nested".into()]);
+        app.folder = Some("src".into());
+
+        // 差分ツリー表示中: E で開いているファイルのフォルダを展開して左ペインにフォーカスする
+        let reveal_key = KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT);
+        assert!(!app.key(reveal_key));
+        assert!(app.focus == Focus::Files);
+        assert!(app.folder.is_none());
+        assert!(!app.collapsed.contains("src"));
+        assert!(!app.collapsed.contains("src/nested"));
+        assert_eq!(app.current(), Some(1));
+
+        // 左ペインの [位置] ボタンが描画され、クリックで同じターゲット操作が走る
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        app.focus = Focus::Diff;
+        app.collapsed.insert("src/nested".into());
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let button = app
+            .mouse_targets
+            .borrow()
+            .iter()
+            .find(|(_, action)| *action == MouseAction::RevealInBrowser)
+            .map(|(area, _)| *area)
+            .expect("target button should be registered on the left pane");
+        app.activate_mouse_control(MouseAction::RevealInBrowser);
+        assert!(button.width >= 6);
+        assert!(app.focus == Focus::Files);
+        assert!(!app.collapsed.contains("src/nested"));
+
+        // 全ファイルツリー表示中: 別フォルダに移動・折りたたんだ状態から開いているソースにフォーカスを戻す
+        app.file_browser.active = true;
+        app.file_browser.head = Some("headcommit".into());
+        let (tx, rx) = mpsc::channel();
+        app.file_browser.paths_job = Some(rx);
+        tx.send(Ok(vec![
+            "a.rs".into(),
+            "docs/readme.md".into(),
+            "src/nested/target.rs".into(),
+        ]))
+        .unwrap();
+        assert!(app.poll_file_browser());
+        let mut source = Source::new("headcommit".into(), "docs/readme.md".into(), 1, "hi".into());
+        source.from_browser = true;
+        app.overlay = Overlay::Source(source);
+        app.focus = Focus::Diff;
+        app.file_browser.collapsed.insert("docs".into());
+        app.file_browser.selected = 0;
+        app.file_browser.rebuild_rows();
+        assert!(!app.key(reveal_key));
+        assert!(app.focus == Focus::Files);
+        assert!(!app.file_browser.collapsed.contains("docs"));
+        assert_eq!(
+            app.browser_selected_path().as_deref(),
+            Some("docs/readme.md")
+        );
+        assert!(matches!(&app.overlay, Overlay::Source(s) if s.from_browser && s.path == "docs/readme.md"));
+
+        // 検索・参照から開いたソースでも E で全ファイルツリーにターゲットできる
+        let mut from_search =
+            Source::new("headcommit".into(), "docs/readme.md".into(), 1, "hi".into());
+        from_search.return_focus = Some(Focus::Diff);
+        app.overlay = Overlay::Source(from_search);
+        app.file_browser.active = false;
+        assert!(!app.key(reveal_key));
+        assert!(app.file_browser.active);
+        assert_eq!(
+            app.browser_selected_path().as_deref(),
+            Some("docs/readme.md")
+        );
     }
 }

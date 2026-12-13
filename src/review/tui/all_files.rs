@@ -400,6 +400,14 @@ impl App {
                     search.source_job = Some((path, line.unwrap_or(1), rx));
                 }
             }
+            _ if is_reveal_key(key) && !editing => {
+                if let Some((path, line)) = search.target() {
+                    if self.request_browser_reveal(&search.head, &path, line.unwrap_or(1)) {
+                        self.remember_all_files(&search);
+                        return;
+                    }
+                }
+            }
             _ if editing => {
                 let tab = search.tab;
                 if search.carets[tab].edit(&mut search.queries[tab], key, 4096) {

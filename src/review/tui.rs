@@ -1153,6 +1153,18 @@ impl App {
                     KeyCode::Down | KeyCode::Char('j') => {
                         selected = shifted(selected, 1, self.references(tab).count());
                     }
+                    _ if is_reveal_key(key) => {
+                        let target = self.references(tab).nth(selected).and_then(|reference| {
+                            let file = self.current()?;
+                            let (commit, _) = self.comparison.files[file].source(&self.comparison);
+                            Some((commit.to_owned(), reference.path.clone(), reference.line))
+                        });
+                        if let Some((commit, path, line)) = target {
+                            if self.request_browser_reveal(&commit, &path, line) {
+                                return false;
+                            }
+                        }
+                    }
                     KeyCode::Enter => {
                         let reference = self.references(tab).nth(selected);
                         if let Some(reference) = reference {
@@ -1189,10 +1201,12 @@ impl App {
                         self.overlay = Overlay::Command(String::new(), Some(Box::new(source)));
                         return false;
                     }
-                    KeyCode::Char('g')
-                        if key.modifiers == KeyModifiers::CONTROL && source.symbols.is_some() =>
-                    {
-                        if self.request_browser_reveal(
+                    _ if is_reveal_key(key) => {
+                        if source.from_browser {
+                            self.target_browser_source_in_filer(&source.path);
+                        } else if source.from_diff {
+                            self.target_diff_in_filer();
+                        } else if self.request_browser_reveal(
                             &source.commit,
                             &source.path,
                             (source.matched as u32).saturating_add(1),
@@ -1293,7 +1307,7 @@ impl App {
     fn main_key(&mut self, key: KeyEvent) -> bool {
         match key.code {
             KeyCode::Char('e') => self.expand_visible_gap(false),
-            KeyCode::Char('E') => self.expand_visible_gap(true),
+            _ if is_reveal_key(key) => self.target_diff_in_filer(),
             KeyCode::Char('a') => self.toggle_full_file(),
             KeyCode::Char('A') => self.open_head_source(),
             KeyCode::Char('P') => self.open_markdown_preview(),
@@ -1542,7 +1556,7 @@ impl App {
                     ("省略区間を開閉", "ze"), ("全体／差分", "a"), ("全差分／1ファイル", "D"),
                 ],
                 Overlay::Source(s) if s.symbols.is_some() => &[
-                    ("全ファイルで開く", "Ctrl+G"), ("ジャンプ元に戻る", "Esc"), ("ファイル内検索", "/"), ("検索結果に戻る", "q"),
+                    ("全ファイルで開く", "E"), ("ジャンプ元に戻る", "Esc"), ("ファイル内検索", "/"), ("検索結果に戻る", "q"),
                 ],
                 Overlay::Source(s) if s.from_diff && markdown::is_markdown(&s.path) => {
                     &[("差分に戻る", "A"), ("整形表示", "P"), ("ファイル内検索", "/")]
@@ -1824,6 +1838,7 @@ impl App {
             area,
             &mut state,
         );
+        self.draw_filer_target_button(frame, area);
         if matches!(self.overlay, Overlay::None) || self.inline_code() {
             let start = state.offset();
             self.register_list_rows(inner, start, rows.len().saturating_sub(start));
@@ -2415,6 +2430,11 @@ impl App {
                 ("全ファイルで開く", MouseAction::RevealInBrowser),
                 ("ジャンプ元へ戻る", MouseAction::Key(KeyCode::Esc)),
             ]
+        } else if !source.from_browser && !source.from_diff {
+            &[
+                ("全ファイルで開く", MouseAction::RevealInBrowser),
+                ("戻る", MouseAction::Key(KeyCode::Char('q'))),
+            ]
         } else {
             &[("戻る", MouseAction::Key(KeyCode::Char('q')))]
         };
@@ -2453,6 +2473,13 @@ fn job_result<T>(job: &Job<T>) -> Option<std::result::Result<T, String>> {
         Err(TryRecvError::Empty) => None,
         Err(TryRecvError::Disconnected) => Some(Err("読み込み処理が終了しました".into())),
     }
+}
+
+fn is_reveal_key(key: KeyEvent) -> bool {
+    key.code == KeyCode::Char('E')
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
 }
 
 fn is_test_filter_key(key: KeyEvent, browsing_results: bool) -> bool {

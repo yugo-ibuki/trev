@@ -639,7 +639,7 @@ impl App {
                     search.source_job = None;
                 }
             }
-            KeyCode::Char('g') if key.modifiers == KeyModifiers::CONTROL && !search.editing => {
+            _ if is_reveal_key(key) && !search.editing => {
                 if let Some(hit) = search.results.as_ref().and_then(|r| r.hits.get(search.selected)) {
                     if self.request_browser_reveal(&search.commit, &hit.path, hit.line) {
                         return;
@@ -865,7 +865,7 @@ impl App {
         } else {
             ""
         };
-        frame.render_widget(Paragraph::new(format!("名前と構文による候補です。同名の別要素を含む場合があります。{limit}\nTab:定義/使用箇所 j/k・↑↓:移動 /:検索語を編集\nCtrl+T:テスト除外 / 使用箇所でt:処理・テスト Ctrl+G:全ファイルで開く Enter:検索/開く Esc:戻る")).wrap(Wrap { trim: false }), regions[4]);
+        frame.render_widget(Paragraph::new(format!("名前と構文による候補です。同名の別要素を含む場合があります。{limit}\nTab:定義/使用箇所 j/k・↑↓:移動 /:検索語を編集\nCtrl+T:テスト除外 / 使用箇所でt:処理・テスト E:全ファイルで開く Enter:検索/開く Esc:戻る")).wrap(Wrap { trim: false }), regions[4]);
     }
 }
 
@@ -903,7 +903,7 @@ mod tests {
             truncated: false,
         });
         app.overlay = Overlay::Symbols(Box::new(search));
-        let key = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL);
+        let key = KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT);
         assert!(!app.key(key));
         assert!(app.browser_reveal_pending());
         let Overlay::Symbols(search) = std::mem::replace(&mut app.overlay, Overlay::None) else {
